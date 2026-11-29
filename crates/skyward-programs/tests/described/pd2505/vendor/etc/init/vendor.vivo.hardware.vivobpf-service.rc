@@ -1,0 +1,6 @@
+service vivobpf-hal-1 /vendor/bin/hw/vendor.vivo.hardware.vivobpf-service
+    interface aidl vendor.vivo.hardware.vivobpf.IVivoBpf/default
+    class late_start
+    user root
+    group system radio audio readtracefs
+    oneshot

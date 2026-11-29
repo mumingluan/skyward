@@ -185,6 +185,8 @@ pub struct Inputs {
     /// the phone awake until it is read.
     wakeful: Wakeful,
     panel: Option<Panel>,
+    panel_index: usize,
+    panel_seen: usize,
     buttons: Vec<(PathBuf, RawDevice)>,
     seen: HashSet<PathBuf>,
     /// What the touchscreen is told each time its panel is taken in.
@@ -194,7 +196,7 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
+    pub fn open(w: u32, h: u32, panel_index: usize, touch_writes: Vec<Write>) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error()).context("create inotify instance");
@@ -212,6 +214,8 @@ impl Inputs {
             watch,
             wakeful,
             panel: None,
+            panel_index,
+            panel_seen: 0,
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
@@ -225,12 +229,21 @@ impl Inputs {
         Ok(inputs)
     }
 
-    /// Take in the devices under /dev/input not seen before: the first
+    /// Take in the devices under /dev/input not seen before: the matching
     /// direct multitouch device as the panel, and every device with a
     /// power, volume or back key as buttons. A panel taken in is told what
     /// the device description writes to the touchscreen.
     fn scan(&mut self) -> Result<()> {
-        for (path, dev) in evdev::raw_stream::enumerate() {
+        let mut found: Vec<(PathBuf, RawDevice)> = evdev::raw_stream::enumerate().collect();
+        found.sort_by_key(|(path, _)| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("event"))
+                .and_then(|num| num.parse::<u32>().ok())
+                .unwrap_or(u32::MAX)
+        });
+        let mut fallback_panel: Option<(PathBuf, RawDevice)> = None;
+        for (path, dev) in found {
             if !self.seen.insert(path.clone()) {
                 continue;
             }
@@ -241,17 +254,33 @@ impl Inputs {
             let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
             eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
             if direct && mt && self.panel.is_none() {
-                self.wakeful.add(dev.as_raw_fd())?;
-                self.panel = Some(Panel::new(path, dev)?);
-                for w in &self.touch_writes {
-                    fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
-                    skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
+                let idx = self.panel_seen;
+                self.panel_seen += 1;
+                if idx == self.panel_index {
+                    self.adopt_panel(path, dev)?;
+                } else if fallback_panel.is_none() {
+                    fallback_panel = Some((path, dev));
                 }
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.buttons.push((path, dev));
             }
+        }
+        if self.panel.is_none()
+            && let Some((path, dev)) = fallback_panel
+        {
+            self.adopt_panel(path, dev)?;
+        }
+        Ok(())
+    }
+
+    fn adopt_panel(&mut self, path: PathBuf, dev: RawDevice) -> Result<()> {
+        self.wakeful.add(dev.as_raw_fd())?;
+        self.panel = Some(Panel::new(path, dev)?);
+        for w in &self.touch_writes {
+            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
         }
         Ok(())
     }

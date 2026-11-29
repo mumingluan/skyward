@@ -1,0 +1,93 @@
+[device]
+codename = "pht110"
+brand = "OPPO"
+model = "OPPO Find N3 Flip"
+ab = true
+soc = { hans = "天玑 9200 移动平台", hant = "天璣 9200 行動平台", en = "MediaTek Dimensity 9200" }
+os_version_prop = "ro.build.display.id"
+market_name_prop = "ro.vendor.oplus.market.name"
+ota_devices = ["OP5607L1", "PHT110"]
+suspend = false
+
+# Primary foldable inner AMOLED (1080x2520); when folded, KmsSurface selects
+# the active cover AMOLED (DSI-2, 382x720) together with lcd-backlight1 and
+# touchpanel1 automatically.
+[display]
+width = 1080
+height = 2520
+density = 480
+diagonal = 6.8
+corner_radius = 120
+crtc_off = true
+blocking_power_modeset = true
+
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "odm_dlkm", "vendor", "system_dlkm"]
+# vendor_boot's modules.load.recovery loads display, FocalTech dual-panel
+# touch, Awinic aw8697 vibrator and Trustonic mcDrvModule, leaving out only
+# the hardware cpufreq driver.
+load = ["mediatek-cpufreq-hw"]
+
+# Trustonic mcDriverDaemon stores its secure registry under /mnt/vendor/persist,
+# and MediaTek's wlan_assistant reads Wi-Fi calibration and MAC from nvdata/nvcfg.
+[partitions]
+mounted = ["persist", "nvdata", "nvcfg", "protect1", "protect2"]
+
+# MediaTek ConnInfra + ConnV3 / ConnAC3 (MT6639) Wi-Fi 7 sequence from
+# init_conninfra.rc, init.btmtk_uart.rc, init.wlan_drv.rc and libwifi-hal.so:
+# MT6639's ConnV3 power-on and pre-calibration (`connv3_pwr_on`) talk to the
+# discrete combo chip over `/dev/ttyS3` through `btmtk_uart_unify` +
+# `uart_launcher` before PCIe link training can succeed; then `wlan_assistant`
+# loads NVRAM (`vendor.mtk.nvram.ready=1`), and writing "1" + "STA" to
+# `/dev/wmtWifi` brings up `wlan0` in station mode ("0" on power-off).
+[wlan]
+wait_connv3_precal = true
+firmware = [
+    { name = "wifi.cfg", path = "/odm/etc/wifi/wifi.cfg" },
+    { name = "wifitasar.cfg", path = "/odm/etc/wifi/wifitasar.cfg", optional = true },
+]
+pre_modules = ["connfem", "conninfra"]
+pre_services = [
+    { path = "/vendor/bin/conninfra_loader", libraries = ["/system/lib64", "/odm/lib64", "/vendor/lib64"], oneshot = true, user = "root", groups = ["system"] },
+]
+modules = ["btmtk_uart_unify", "wmt_chrdev_wifi_connac3", "wlan_drv_gen4m_6985_6639"]
+services = [
+    { path = "/vendor/bin/uart_launcher", args = ["-f", "1", "-p", "/dev/ttyS3"], libraries = ["/system/lib64", "/odm/lib64", "/vendor/lib64"], user = "root", groups = ["bluetooth", "system"] },
+    { path = "/vendor/bin/wlan_assistant", libraries = ["/system/lib64", "/odm/lib64", "/vendor/lib64"], ready_property = "vendor.mtk.nvram.ready", user = "root", groups = ["wifi", "system", "gps", "inet"] },
+]
+writes = [
+    { path = "/dev/wmtWifi", value = "1" },
+    { path = "/dev/wmtWifi", value = "STA" },
+]
+off_writes = [{ path = "/dev/wmtWifi", value = "0" }]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/odm/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+registers = ["vendor.oplus.hardware.wifi.supplicant.IOplusSupplicant/default"]
+probe = "http://conn1.coloros.com/generate_204"
+
+# Awinic aw8697 linear motor exposed under /sys/class/leds/vibrator (f0 ~175.5 Hz).
+[haptics]
+resonance = "/sys/class/leds/vibrator/f0"
+strength = { lightest = 0.25, strongest = 0.85 }
+
+[backup]
+efs = ["nvram", "nvdata", "nvcfg", "protect1", "protect2", "persist", "proinfo"]
+data_skipped = [
+    "vendor/mcRegistry",
+    "vendor/thh",
+    "vendor/fingerprint",
+    "vendor_de/*/fpdata",
+]
+
+[wipe]
+logs = [
+    "/data/debugging",
+    "/data/oplusbootstats",
+    "/data/persist_log",
+    "/data/vendor/aee_exp",
+    "/data/vendor/connsyslog",
+    "/data/vendor/log",
+    "/data/vendor/tombstones",
+]

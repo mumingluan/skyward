@@ -53,8 +53,22 @@ pub fn entries(text: &str) -> Vec<Entry> {
 
 /// Every entry of the phone's own table, read from wherever the table is.
 fn table() -> Result<Vec<Entry>> {
+    let mut candidates: Vec<String> = FILES.iter().map(|s| (*s).to_string()).collect();
+    if let Ok(Some(hw)) = crate::boot_param("androidboot.hardware")
+        && !hw.is_empty()
+    {
+        for path in [
+            format!("/vendor/etc/fstab.{hw}"),
+            format!("/odm/etc/fstab.{hw}"),
+            format!("/first_stage_ramdisk/fstab.{hw}"),
+        ] {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
     let mut out = Vec::new();
-    for file in FILES {
+    for file in &candidates {
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

@@ -669,8 +669,29 @@ fn phone(slot: Slot) -> Result<Phone> {
         }),
         _ => None,
     };
+    let mut aliases = Vec::new();
+    for candidate in [
+        props.get("ro.product.device").cloned(),
+        props.get("ro.build.product").cloned(),
+        prop("ro.build.product"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !candidate.is_empty() && !aliases.contains(&candidate) {
+            aliases.push(candidate);
+        }
+    }
+    if let Ok(cfg) = skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG)) {
+        for name in cfg.device.ota_devices {
+            if !name.is_empty() && !aliases.contains(&name) {
+                aliases.push(name);
+            }
+        }
+    }
     Ok(Phone {
-        device: prop("ro.product.device").context("ro.product.device is unset")?,
+        device: prop("ro.product.device").or_else(|| props.get("ro.product.device").cloned()).context("ro.product.device is unset")?,
+        aliases,
         serial: prop("ro.serialno").unwrap_or_default(),
         installed,
     })

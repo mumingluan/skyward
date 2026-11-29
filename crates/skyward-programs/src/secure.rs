@@ -77,7 +77,7 @@ const WEAVERS: [(&str, Through, Option<Driver>); 3] = [
 /// and the ones the secure world's apps are opened through.
 const LISTENERS: &str = "qseecomd";
 const LISTENERS_READY: &str = "vendor.sys.listeners.registered";
-const OPENERS: [&str; 2] = ["ssgtzd", "hlosminkdaemon"];
+const OPENERS: [&str; 3] = ["ssgtzd", "hlosminkdaemon", "mcDriverDaemon"];
 
 /// The directory for hardware services of the older kind, by the name init
 /// knows it under, and the property it sets once it takes calls.

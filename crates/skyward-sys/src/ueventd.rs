@@ -9,7 +9,7 @@ pub const GROUP_FILES: [&str; 2] = ["/vendor/etc/group", "/odm/etc/group"];
 /// The accounts Android fixes once and for all. The rules, and the init
 /// scripts of the phone's own programs, name them rather than their
 /// numbers, and a recovery has no list of its own to look them up in.
-const ACCOUNTS: [(&str, u32); 33] = [
+const ACCOUNTS: &[(&str, u32)] = &[
     ("root", 0),
     ("system", 1000),
     ("radio", 1001),
@@ -31,17 +31,47 @@ const ACCOUNTS: [(&str, u32); 33] = [
     ("keystore", 1017),
     ("usb", 1018),
     ("drm", 1019),
+    ("mdnsr", 1020),
     ("gps", 1021),
     ("media_rw", 1023),
     ("mtp", 1024),
     ("drmrpc", 1026),
     ("nfc", 1027),
+    ("sdcard_r", 1028),
+    ("clat", 1029),
+    ("loop_radio", 1030),
+    ("media_drm", 1031),
+    ("package_info", 1032),
+    ("sdcard_pics", 1033),
+    ("sdcard_av", 1034),
+    ("sdcard_all", 1035),
+    ("logd", 1036),
+    ("shared_relro", 1037),
+    ("dbus", 1038),
+    ("tlsdate", 1039),
+    ("media_ex", 1040),
     ("audioserver", 1041),
+    ("mediacodec", 1046),
     ("cameraserver", 1047),
+    ("tombstoned", 1058),
+    ("ese", 1068),
+    ("credstore", 1076),
     ("shell", 2000),
+    ("cache", 2001),
+    ("diag", 2002),
+    ("net_bt_admin", 3001),
+    ("net_bt", 3002),
+    ("inet", 3003),
+    ("net_raw", 3004),
+    ("net_admin", 3005),
+    ("net_bw_stats", 3006),
+    ("net_bw_acct", 3007),
     ("readproc", 3009),
     ("wakelock", 3010),
     ("uhid", 3011),
+    ("readtracefs", 3012),
+    ("everybody", 9997),
+    ("misc", 9998),
     ("nobody", 9999),
 ];
 
@@ -210,6 +240,8 @@ mod tests {
     fn a_rule_gives_a_node_its_owner_and_permissions() {
         let parsed = rules("/dev/smcinvoke            0660   system     drmrpc\n", &known());
         assert_eq!(parsed, vec![Rule { path: "/dev/smcinvoke".into(), mode: 0o660, uid: 1000, gid: 1026 }]);
+        assert_eq!(account(&known(), "inet"), Some(3003));
+        assert_eq!(account(&known(), "net_admin"), Some(3005));
     }
 
     #[test]

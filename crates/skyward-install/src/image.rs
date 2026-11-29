@@ -387,15 +387,22 @@ pub fn is_skyward<R: Read + Seek>(file: &mut R) -> Result<bool> {
 pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
     let mut head = Vec::with_capacity(4096);
     file.take(4096).read_to_end(&mut head).context("read the image's first bytes")?;
-    if !head.starts_with(BOOT_MAGIC) {
+    let (ramdisk_at, ramdisk_len) = if head.starts_with(BOOT_MAGIC) {
+        let header = Header::parse(&mut Cursor::new(&head)).context("read the boot image header")?;
+        if header.ramdisk_size() == 0 {
+            return Ok(None);
+        }
+        (header.ramdisk_position() as u64, u64::from(header.ramdisk_size()))
+    } else if head.starts_with(VENDOR_BOOT_MAGIC) {
+        let Some((at, len)) = vendor_boot_ramdisk_span(file, &head)? else {
+            return Ok(None);
+        };
+        (at, len)
+    } else {
         return Ok(None);
-    }
-    let header = Header::parse(&mut Cursor::new(&head)).context("read the boot image header")?;
-    if header.ramdisk_size() == 0 {
-        return Ok(None);
-    }
-    file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
-    let mut ramdisk = BufReader::new(file.take(u64::from(header.ramdisk_size())));
+    };
+    file.seek(SeekFrom::Start(ramdisk_at)).context("seek to the ramdisk")?;
+    let mut ramdisk = BufReader::new(file.take(ramdisk_len));
     let start = ramdisk.fill_buf().context("read the ramdisk's first bytes")?;
     if ![LZ4_LEGACY, LZ4_FRAME, GZIP, NEWC].iter().any(|magic| start.starts_with(magic)) {
         return Ok(None);
@@ -406,6 +413,154 @@ pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
         Ok(config)
     };
     find(ramdisk, |name| name == skyward_config::ramdisk::CONFIG, read).context("read the ramdisk")
+}
+
+fn vendor_boot_ramdisk_span<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<Option<(u64, u64)>> {
+    if head.len() < 2112 {
+        return Ok(None);
+    }
+    let u32_at = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().expect("4 bytes"));
+    let version = u32_at(head, 8);
+    if version != 3 && version != 4 {
+        return Ok(None);
+    }
+    let page = u64::from(u32_at(head, 12));
+    if page == 0 || !page.is_power_of_two() {
+        return Ok(None);
+    }
+    let vram_size = u64::from(u32_at(head, 24));
+    if vram_size == 0 {
+        return Ok(None);
+    }
+    let hdr_size = u64::from(u32_at(head, 2096));
+    let dtb_size = u64::from(u32_at(head, 2100));
+    let off_ramdisk = hdr_size.div_ceil(page) * page;
+    if version == 4 && head.len() >= 2128 {
+        let table_size = u32_at(head, 2112) as usize;
+        let entry_num = u32_at(head, 2116) as usize;
+        let entry_size = u32_at(head, 2120) as usize;
+        if entry_num > 1 && entry_size >= 108 && entry_num.checked_mul(entry_size) == Some(table_size) {
+            let off_dtb = off_ramdisk + vram_size.div_ceil(page) * page;
+            let off_table = off_dtb + dtb_size.div_ceil(page) * page;
+            let mut raw = vec![0u8; table_size];
+            file.seek(SeekFrom::Start(off_table)).context("seek to vendor_ramdisk_table")?;
+            file.read_exact(&mut raw).context("read vendor_ramdisk_table")?;
+            let mut chosen = 0usize;
+            for i in 0..entry_num {
+                let e = &raw[i * entry_size..(i + 1) * entry_size];
+                let rtype = u32_at(e, 8);
+                let rname = e[12..44].split(|&b| b == 0).next().unwrap_or_default();
+                if rtype == 2 || rname == b"recovery" {
+                    chosen = i;
+                    break;
+                }
+            }
+            let e = &raw[chosen * entry_size..(chosen + 1) * entry_size];
+            let rsize = u64::from(u32_at(e, 0));
+            let roff = u64::from(u32_at(e, 4));
+            if rsize == 0 {
+                return Ok(None);
+            }
+            return Ok(Some((off_ramdisk + roff, rsize)));
+        }
+    }
+    Ok(Some((off_ramdisk, vram_size)))
+}
+
+/// Which partition holds the phone's recovery among the links in `dir`:
+/// `recovery` where the phone has one per slot, otherwise `vendor_boot`.
+pub fn recovery_partition(dir: &Path) -> &'static str {
+    if device(dir, "recovery", Slot::A).exists() {
+        "recovery"
+    } else {
+        "vendor_boot"
+    }
+}
+
+const BUILD_AND_RECOVERY_PROPS: [&str; 7] = [
+    "ro.build.version.release",
+    "ro.build.version.security_patch",
+    "ro.vendor.build.security_patch",
+    "ro.secure",
+    "ro.adb.secure",
+    "ro.debuggable",
+    "ro.ota.allow_downgrade",
+];
+
+fn without_props(props: &[u8], names: &[&str]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(props.len());
+    for line in props.split_inclusive(|b| *b == b'\n') {
+        let key = line.split(|b| *b == b'=').next().unwrap_or_default();
+        if !names.iter().any(|n| n.as_bytes() == key) {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
+/// Apply Skyward's recovery files from `source_skyward` onto a slot's
+/// `vendor_boot` partition bytes `target_slot_bytes`, keeping all of that
+/// slot's kernel modules, device tree and bootconfig as the base, and return the full
+/// partition image ending in an unsigned AVB footer.
+pub fn overlay_skyward_vendor_boot(source_skyward: &[u8], target_slot_bytes: &[u8]) -> Result<Vec<u8>> {
+    use skyward_bootimg::{avb, lz4_legacy, Ramdisk as BootRamdisk, RecoveryImage, VendorBootImage};
+    use skyward_config::ramdisk as paths;
+
+    let src_img = RecoveryImage::parse(source_skyward).context("parse Skyward image")?;
+    let src_rd = BootRamdisk::decode(src_img.ramdisk()).context("decode Skyward ramdisk")?;
+    let mut dst_vb = VendorBootImage::parse(target_slot_bytes).context("parse slot vendor_boot")?;
+    let mut dst_rd = BootRamdisk::decode(&dst_vb.ramdisk).context("decode slot vendor_boot ramdisk")?;
+
+    let recovery_bin = src_rd
+        .find(paths::RECOVERY)
+        .with_context(|| format!("{} missing from Skyward image", paths::RECOVERY))?
+        .data
+        .clone();
+    dst_rd.upsert(paths::RECOVERY, 0o755, recovery_bin)?;
+    let (_, recovery_name) = paths::RECOVERY.rsplit_once('/').expect("recovery path in folder");
+    for command in paths::COMMANDS {
+        dst_rd.link(command, recovery_name)?;
+    }
+    if src_rd.find(paths::FONT).is_some() {
+        dst_rd.entries.retain(|entry| entry.name != paths::FONT_ZSTD);
+    } else if src_rd.find(paths::FONT_ZSTD).is_some() {
+        dst_rd.entries.retain(|entry| entry.name != paths::FONT);
+    }
+    for (path, mode) in [
+        (paths::SYSTEM_INIT, 0o755),
+        (paths::CONFIG, 0o644),
+        (paths::FONT, 0o644),
+        (paths::FONT_ZSTD, 0o644),
+        (paths::MONO, 0o644),
+        (paths::MONO_LICENSE, 0o644),
+        (paths::MTP_RC, 0o644),
+    ] {
+        if let Some(entry) = src_rd.find(path) {
+            dst_rd.upsert(path, mode, entry.data.clone())?;
+        }
+    }
+    if dst_rd.find(paths::TASK_PROFILES).is_none()
+        && let Some(tp) = src_rd.find(paths::TASK_PROFILES)
+    {
+        dst_rd.add(paths::TASK_PROFILES, 0o644, tp.data.clone())?;
+    }
+    if let Some(stock_props) = dst_rd.find(paths::PROP_DEFAULT).map(|e| e.data.clone()) {
+        let mut props = without_props(&stock_props, &BUILD_AND_RECOVERY_PROPS);
+        props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
+        dst_rd.replace(paths::PROP_DEFAULT, props)?;
+    }
+    for extra in ["system/build.prop", "vendor/build.prop", "odm/etc/build.prop", "product/etc/build.prop", "system_ext/etc/build.prop"] {
+        if let Some(existing) = dst_rd.find(extra).filter(|e| !e.is_dir()).map(|e| e.data.clone()) {
+            let _ = dst_rd.replace(extra, without_props(&existing, &BUILD_AND_RECOVERY_PROPS));
+        }
+    }
+
+    if dst_rd.find(paths::FONT_ZSTD).is_some() {
+        dst_rd.prioritize_tree("skyward");
+    }
+    dst_vb.ramdisk = lz4_legacy(&dst_rd.archive()?);
+    let bytes = dst_vb.to_bytes()?;
+    avb::footed(&bytes, "vendor_boot", target_slot_bytes.len(), &Sha256::digest(&bytes))
 }
 
 /// The partition `name` of `slot` among the links in `dir`.

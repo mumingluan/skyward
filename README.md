@@ -103,9 +103,20 @@ merged, super and the logical partitions in it are not flashed.
 
 | Device | Codename | Tested system version |
 | --- | --- | --- |
+| iQOO 15 | `pd2505` | PD2505_A_17.1.11.4.W10.V000L1 (OriginOS 7 / Android 17) |
+| OPPO Find N3 Flip | `pht110` | PHT110_17.0.0.100(CN01) (ColorOS 17 / Android 17) |
 | Xiaomi 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM (Android 17) |
 | Xiaomi 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM (Android 16) |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM (Android 17) |
+
+### Platform and device adaptations in this fork
+
+- **`vendor_boot` v3/v4 & ramdisk budget**: `VNDRBOOT` Header v3/v4 (`vendor_ramdisk_table`) parsing, repacking, unsigned AVB hash footer generation, and post-OTA automatic Skyward retention (`patch_skyward_into_vendor_boot`) for phones whose recovery lives in `vendor_boot` (`pht110`), alongside ramdisk-only Boot Header v4 `recovery` (`kernel_size = 0`, booted via `boot` + `vendor_boot` + `pvmfw`) on `pd2505`. `skyward-pack` and `skyward-ui` also support a Zstandard-compressed UI variable font (`skyward/MiSansVF.ttf.zst`) with `skyward/` cpio prioritization so `pht110`'s `vendor_boot` + `init_boot` stay within MediaTek LK's 64 MiB `mb_ramdisk` reservation (`devices/pht110/check_lk_ramdisk.py`).
+- **Foldable display, KMS & panel power**: Active built-in DSI connector selection (`KmsSurface`) across foldable inner (`1080×2520`) and cover (`382×720`) AMOLED panels on `pht110`, secondary panel shutdown, matched `panel*-backlight` / `lcd-backlight*` and `touchpanel*` routing, MediaTek `DISP_MODE_IDX` high-refresh switching, synchronous CRTC blanking/wake (`blocking_power_modeset`, `crtc_off`), and post-backlight frame presentation to flush MIPI DCS brightness updates queued behind `mediatek-drm` CMDQ frame-done events. Kernel `s2idle` suspend checks `KEY_POWER` wakeup capability and honors `suspend = false`.
+- **WLAN bring-up (Qualcomm CNSS2 & MediaTek ConnV3)**:
+  - **iQOO 15 (`pd2505`)**: Multi-source `.ko` dependency resolution across `vendor_boot`, `vendor_dlkm`, `vendor`, and non-flattened `system_dlkm/lib/modules`, `modem` firmware mounting, Vivo `cnss2` `fix_project` + recovery calibration writes for Peach v2 Wi-Fi 7 (`qca_cld3_peach_v2`), and `ISupplicantVendor` AIDL registration.
+  - **OPPO Find N3 Flip (`pht110`)**: `btmtk_uart_unify` + `uart_launcher` (`/dev/ttyS3`) line-discipline readiness wait, asynchronous `ConnV3` pre-calibration wait (`wait_connv3_precal`) before WMT power-on, `wlan_assistant` NVRAM initialization, `IOplusSupplicant` registration, and a dedicated MT6639 PCIe 32-bit DMA recovery driver patch, build script, and DWARF/BTF ABI verifier (`devices/pht110/`) for recovery environments running with `disable_dma32=on` and without `wlan_page_pool`.
+- **FBEv2 decryption, secure services & OTA**: Qualcomm `qseecomd` / `smcinvoke` / `onekeymint` and MediaTek Trustonic `mcDriverDaemon` (`persist`, `nvdata`, `nvcfg`, `protect1`, `protect2`) bring-up, `libhardware` module selector adoption (`ro.hardware.gatekeeper`, `ro.hardware.kmsetkey`), ramdisk/partition `build.prop` security-patch stripping, Binder object alignment fixes, EROFS/F2FS SELinux mount-context fallback, board/product `pre-device` alias matching (`canoe`, `OP5607L1`), and Vivo factory recovery OTA queries (`sysupgrade.vivo.com.cn/api2`).
 
 ### 🚧 Under construction
 
@@ -149,6 +160,13 @@ the slot the phone runs from, with the phone in fastboot mode:
 ```sh
 unzip skyward-v0.5.1-nezha-OS4.0.4.0.XPACNXM.zip
 fastboot flash recovery skyward-v0.5.1-nezha-OS4.0.4.0.XPACNXM.img
+fastboot reboot recovery
+```
+
+On phones without a dedicated `recovery` partition (such as `pht110`), flash the `vendor_boot` partition of the active slot instead:
+
+```sh
+fastboot flash vendor_boot skyward-v0.5.1-pht110-17.0.0.100.img
 fastboot reboot recovery
 ```
 

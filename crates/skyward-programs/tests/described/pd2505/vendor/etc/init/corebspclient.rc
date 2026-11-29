@@ -1,0 +1,70 @@
+service corebspclient /vendor/bin/corebspclient
+    class main
+    user system
+    group root system shell
+    disabled
+    oneshot
+
+on post-fs-data
+    mkdir /data/vendor/bbkpanic 0777 system system
+    chmod 777 /data/vendor/ramdump
+
+
+on property:persist.vendor.ssr.vivo.copydump=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/ramdump/ssrminidump /data/vendor/bbkpanic/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/vendor/bbkpanic/ssrminidump
+    exec - system -- /vendor/bin/corebspclient vivo_subsystem_dump ssr_minidump
+
+on boot
+    exec - system -- /vendor/bin/corebspclient vivo_subsystem_dump subsystem_ramdump
+    # vivo ssr_minidump start
+    chown system system /sys/module/qcom_ramdump/parameters/enable_dump_collection
+    chmod 0660 /sys/module/qcom_ramdump/parameters/enable_dump_collection
+    write /sys/module/qcom_ramdump/parameters/enable_dump_collection 1
+    start vendor.ss_ramdump
+    # vivo ssr_minidump end
+
+on property:ro.boot.bsplog.dump=1
+    exec - system -- /vendor/bin/corebspclient vivo_bsplog
+
+on property:ro.vivo.unisoc_iot_ntn_support=1
+    exec - system -- /vendor/bin/corebspclient firmware_updater ntn
+
+on property:persist.vendor.vivo.ntn.appupdate=1
+    exec - system -- /vendor/bin/corebspclient firmware_updater  ntn -app_trigger
+
+on property:ro.boot.vivo.satellite.support=1
+    exec - system -- /vendor/bin/corebspclient firmware_updater  rpk
+
+on property:ro.boot.vivo.satellite.support=3
+    exec - system -- /vendor/bin/corebspclient firmware_updater  rpk
+
+on property:persist.vendor.ssr.vivo.copy_modemdump=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/bbkpanic/ssrminidump/modem/ssrminidump /data/logData/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/logData/ssrminidump
+    exec u:r:shell:s0 root system -- /system/bin/rm -rf /data/vendor/bbkpanic/ssrminidump/modem/ssrminidump
+    setprop persist.vendor.ssr.vivo.copy_modemdump 0
+
+on property:persist.vendor.ssr.vivo.copy_adspdump=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/bbkpanic/ssrminidump/adsp/ssrminidump /data/logData/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/logData/ssrminidump
+    exec u:r:shell:s0 root system -- /system/bin/rm -rf /data/vendor/bbkpanic/ssrminidump/adsp/ssrminidump
+    setprop persist.vendor.ssr.vivo.copy_adspdump 0
+
+on property:persist.vendor.ssr.vivo.copy_cdspdump=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/bbkpanic/ssrminidump/cdsp/ssrminidump /data/logData/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/logData/ssrminidump
+    exec u:r:shell:s0 root system -- /system/bin/rm -rf /data/vendor/bbkpanic/ssrminidump/cdsp/ssrminidump
+    setprop persist.vendor.ssr.vivo.copy_cdspdump 0
+
+on property:persist.vendor.ssr.vivo.copy_slpidump=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/bbkpanic/ssrminidump/slpi/ssrminidump /data/logData/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/logData/ssrminidump
+    exec u:r:shell:s0 root system -- /system/bin/rm -rf /data/vendor/bbkpanic/ssrminidump/slpi/ssrminidump
+    setprop persist.vendor.ssr.vivo.copy_slpidump 0
+
+on property:persist.vendor.ssr.vivo.copy_boottime=1
+    exec u:r:shell:s0 root system -- /system/bin/cp -rf /data/vendor/boottime/modules /data/logData/
+    exec u:r:shell:s0 root system -- /system/bin/chmod 777 -R  /data/logData/modules
+    exec u:r:shell:s0 root system -- /system/bin/rm -rf /data/vendor/boottime/modules
+    setprop persist.vendor.ssr.vivo.copy_boottime 0

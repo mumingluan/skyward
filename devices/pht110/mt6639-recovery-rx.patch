@@ -1,0 +1,888 @@
+--- a/Makefile
++++ b/Makefile
+@@ -886,6 +886,19 @@
+     ccflags-y += -DCFG_CONTROL_ASPM_BY_FW=0
+ endif
+ 
++ifeq ($(CONFIG_PHT110_RECOVERY_PCI_DMA),y)
++ifneq ($(MODULE_NAME):$(CONFIG_MTK_COMBO_WIFI_HIF):$(CONFIG_RX_ZERO_COPY):$(CONFIG_RX_PAGE_POOL),wlan_drv_gen4m_6985_6639:pcie:y:n)
++$(error PHT110 Recovery PCI DMA requires the MT6985 MT6639 PCIe driver with RX zero copy and no page pool)
++endif
++# These providers ship as vendor modules on PHT110 and are absent from
++# the GKI kernel's generated autoconf.h.
++ifneq ($(CONFIG_MTK_EMI):$(CONFIG_MTK_AEE_FEATURE):$(CONFIG_MTK_AEE_AED):$(CONFIG_MTK_DVFSRC):$(CONFIG_MTK_DEVAPC),m:y:m:m:m)
++$(error PHT110 Recovery requires the device EMI, AEE, DVFSRC and DEVAPC providers)
++endif
++ccflags-y += -DCONFIG_MTK_AEE_AED_MODULE=1 -DCONFIG_MTK_DVFSRC_MODULE=1 -DCONFIG_MTK_DEVAPC_MODULE=1
++ccflags-y += -DCFG_PHT110_RECOVERY_PCI_DMA=1
++endif
++
+ ifeq ($(CONFIG_RX_ZERO_COPY), y)
+     ccflags-y += -DCFG_SUPPORT_RX_ZERO_COPY=1
+     ifeq ($(CONFIG_RX_PAGE_POOL), y)
+@@ -1098,7 +1111,9 @@
+ endif
+ 
+ # Disable ASSERT() for user load, enable for others
+-ifneq ($(TARGET_BUILD_VARIANT),user)
++ifeq ($(CONFIG_PHT110_RECOVERY_PCI_DMA),y)
++    ccflags-y += -DBUILD_QA_DBG=0
++else ifneq ($(TARGET_BUILD_VARIANT),user)
+     ccflags-y += -DBUILD_QA_DBG=1
+ else
+     ccflags-y += -DBUILD_QA_DBG=1
+--- a/chips/common/cmm_asic_connac3x.c
++++ b/chips/common/cmm_asic_connac3x.c
+@@ -2680,13 +2680,21 @@
+ 	power_throttling_init();
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_MTK_DEVAPC)
++#if IS_ENABLED(CONFIG_MTK_DEVAPC) && !IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
+ 	if (!g_fgIsRegDevapcCb) {
+ 		register_devapc_vio_callback(&wlan_devapc_vio_handle);
+ 		g_fgIsRegDevapcCb = TRUE;
+ 	}
+ #endif
+ }
++
++#if IS_ENABLED(CONFIG_MTK_DEVAPC) && IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++noinline void mt6639RecoveryRegisterDevapc(void)
++{
++	/* There is no unregister API. Only module_init calls this function. */
++	register_devapc_vio_callback(&wlan_devapc_vio_handle);
++}
++#endif
+ #endif
+ 
+ #endif /* CFG_SUPPORT_CONNAC3X == 1 */
+--- a/include/chips/cmm_asic_common.h
++++ b/include/chips/cmm_asic_common.h
+@@ -89,6 +89,9 @@
+ #endif
+ void unregister_plat_connsys_cbs(void);
+ void register_plat_connsys_cbs(void);
++#if IS_ENABLED(CONFIG_MTK_DEVAPC) && IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++void mt6639RecoveryRegisterDevapc(void);
++#endif
+ #endif
+ 
+ #endif /* _CMM_ASIC_COMMON_H */
+--- a/os/linux/gl_init.c
++++ b/os/linux/gl_init.c
+@@ -7625,6 +7625,11 @@
+ #endif /* CFG_AP_80211KVR_INTERFACE */
+ 
+ 	DBGLOG(INIT, INFO, "initWlan::End\n");
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) && IS_ENABLED(CONFIG_MTK_DEVAPC)
++	/* Publish the permanent callback only after all fallible initialization. */
++	if (!ret)
++		mt6639RecoveryRegisterDevapc();
++#endif
+ 
+ 	return ret;
+ }				/* end of initWlan() */
+@@ -8118,6 +8123,9 @@
+ #else
+ 
+ module_init(initWlan);
++/* DEVAPC retains a pointer into this module for the rest of the boot. */
++#if !IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) || !IS_ENABLED(CONFIG_MTK_DEVAPC)
+ module_exit(exitWlan);
+-
+-#endif
++#endif
++
++#endif
+--- a/include/nan/wpa_supp/FourWayHandShake.h
++++ b/include/nan/wpa_supp/FourWayHandShake.h
+@@ -387,8 +387,6 @@
+ #define printf(x, y)
+ #define rand() (0)
+ 
+-#define in_range(c, lo, up) ((int)c >= lo && (int)c <= up)
+-/*/#define isprint(c)           in_range(c, 0x20, 0x7f)*/
+ 
+ /*#define bswap_16(a) ((((u16)(a) << 8) & 0xff00) | (((u16)(a) >> 8) & 0xff))*/
+ 
+--- a/os/linux/hif/common/hal_pdma.c
++++ b/os/linux/hif/common/hal_pdma.c
+@@ -1103,8 +1103,14 @@
+ #if HIF_TX_PREALLOC_DATA_BUFFER
+ 		prToken->u4DmaLength = NIC_TX_MAX_SIZE_PER_FRAME +
+ 			u4TxHeadRoomSize;
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++		if (u4Idx >= HIF_DEFAULT_MIN_BSS_TX_CREDIT ||
++		    !halRecoveryAllocToken(prHifInfo, u4Idx, prToken))
++			break;
++#else
+ 		if (prMemOps->allocTxDataBuf)
+ 			prMemOps->allocTxDataBuf(prToken, u4Idx);
++#endif
+ 
+ 		if (!prToken->prPacket) {
+ 			u4FailCnt++;
+@@ -1117,13 +1123,14 @@
+ #endif
+ 		prToken->rPktDmaAddr = 0;
+ 		prToken->u4PktDmaLength = 0;
+-		prToken->u4Token = u4Idx;
++		prToken->u4Token = prTokenInfo->u4TokenNum;
+ 		prToken->u4CpuIdx = TX_RING_DATA_SIZE;
+ 
+ 		prTokenInfo->aprTokenStack[prTokenInfo->u4TokenNum] = prToken;
+ 		prTokenInfo->u4TokenNum++;
+ 	}
+-	if (prTokenInfo->u4TokenNum != HIF_TX_MSDU_TOKEN_NUM) {
++	if (!IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) &&
++	    prTokenInfo->u4TokenNum != HIF_TX_MSDU_TOKEN_NUM) {
+ 		DBGLOG(HAL, WARN, "Msdu Token Memory alloc failed[%u]\n",
+ 		       u4FailCnt);
+ 	}
+@@ -1199,6 +1206,10 @@
+ #endif
+ 	}
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	halRecoveryFreeTxBlocks(prHifInfo, &prTokenInfo->tokenBlocks);
++	prTokenInfo->u4TokenNum = 0;
++#endif
+ 	prTokenInfo->u4UsedCnt = 0;
+ 
+ #if (CFG_TX_HIF_CREDIT_FEATURE == 1)
+@@ -1264,13 +1275,13 @@
+ 	prBusInfo = prAdapter->chip_info->bus_info;
+ #endif
+ 
++	spin_lock_irqsave(&prTokenInfo->rTokenLock, flags);
+ 	if (!halGetMsduTokenFreeCnt(prAdapter)) {
++		spin_unlock_irqrestore(&prTokenInfo->rTokenLock, flags);
+ 		DBGLOG(HAL, INFO, "No more free MSDU token, Used[%u]\n",
+ 			prTokenInfo->u4UsedCnt);
+ 		return NULL;
+ 	}
+-
+-	spin_lock_irqsave(&prTokenInfo->rTokenLock, flags);
+ 
+ 	prToken = prTokenInfo->aprTokenStack[prTokenInfo->u4UsedCnt];
+ 	ktime_get_ts64(&prToken->rTs);
+@@ -1548,11 +1559,27 @@
+ 	if (prBusInfo->DmaShdlInit)
+ 		prBusInfo->DmaShdlInit(prAdapter);
+ 
+-	if (!halWpdmaAllocRing(prAdapter->prGlueInfo, true))
++	if (!halWpdmaAllocRing(prAdapter->prGlueInfo, true)) {
++		/* INIT_HIFINFO_FAIL skips halHifSwInfoUnInit(). The PCIe
++		 * allocations already made for earlier rings still belong to us.
++		 */
++		if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA))
++			halWpdmaFreeRing(prAdapter->prGlueInfo);
+ 		return false;
+-
++	}
++
++	if (!IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA))
++		halWpdmaInitRing(prAdapter->prGlueInfo, true);
++	halInitMsduTokenInfo(prAdapter);
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (!prHifInfo->rTokenInfo.u4TokenNum) {
++		halUninitMsduTokenInfo(prAdapter);
++		halWpdmaFreeRing(prAdapter->prGlueInfo);
++		return false;
++	}
++	/* Tokens and all ring buffers are now ready for the DMA engine. */
+ 	halWpdmaInitRing(prAdapter->prGlueInfo, true);
+-	halInitMsduTokenInfo(prAdapter);
++#endif
+ 	/* Initialize wfdma reInit handshake parameters */
+ 	if ((prChipInfo->asicWfdmaReInit)
+ 	    && (prChipInfo->asicWfdmaReInit_handshakeInit))
+@@ -2449,7 +2476,17 @@
+ 	ASSERT(prGlueInfo);
+ 	prHifInfo = &prGlueInfo->rHifInfo;
+ 	prMemOps = &prHifInfo->rMemOps;
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (u4Num >= NUM_OF_TX_RING || !u4Size ||
++	    u4Size > ARRAY_SIZE(prHifInfo->TxRing[0].Cell) ||
++	    u4DescSize != TXD_SIZE)
++		return false;
++#endif
+ 	prTxDesc = &prHifInfo->TxDescRing[u4Num];
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (prTxDesc->AllocVa && prTxDesc->AllocSize != (size_t)u4Size * u4DescSize)
++		return false;
++#endif
+ 
+ 	/* Don't re-alloc memory when second time call alloc ring */
+ 	prTxDesc->AllocSize = u4Size * u4DescSize;
+@@ -2487,6 +2524,13 @@
+ 		RingBasePa += u4DescSize;
+ 		RingBaseVa += u4DescSize;
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++		if (fgAllocMem && !halRecoveryAllocCmdCell(prHifInfo, u4Num, u4Idx))
++			return false;
++		if (!fgAllocMem && (u4Num == TX_RING_CMD || u4Num == TX_RING_FWDL) &&
++		    !prTxCell->DmaBuf.AllocVa)
++			return false;
++#endif
+ 		if (fgAllocMem && prMemOps->allocTxCmdBuf) {
+ 			bool ret;
+ 
+@@ -2582,6 +2626,14 @@
+ 	prHifInfo = &prGlueInfo->rHifInfo;
+ 	prMemOps = &prHifInfo->rMemOps;
+ 	prRxDesc = &prHifInfo->RxDescRing[u4Num];
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	pRxRing = &prHifInfo->RxRing[u4Num];
++	if (!u4Size || u4Size > ARRAY_SIZE(pRxRing->Cell) ||
++	    u4DescSize != RXD_SIZE || !u4BufSize || u4BufSize > GENMASK(13, 0) ||
++	    (prRxDesc->AllocVa && (prRxDesc->AllocSize != (size_t)u4Size * u4DescSize ||
++				    pRxRing->u4BufSize != u4BufSize)))
++		return false;
++#endif
+ 
+ 	/* Don't re-alloc memory when second time call alloc ring */
+ 	prRxDesc->AllocSize = u4Size * u4DescSize;
+@@ -2776,7 +2828,8 @@
+ 
+ 			pPacket = pTxRing->Cell[j].pPacket;
+ 			pBuffer = pTxRing->Cell[j].pBuffer;
+-			if (prMemOps->unmapTxBuf && pPacket)
++			if (prMemOps->unmapTxBuf &&
++			    (pPacket || (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) && pBuffer)))
+ 				prMemOps->unmapTxBuf(
+ 					prHifInfo, pTxRing->Cell[j].PacketPa,
+ 					pTxD->SDLen0);
+@@ -2787,6 +2840,10 @@
+ 			pTxRing->Cell[j].pBuffer = NULL;
+ 		}
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++		halRecoveryFreeTxBlocks(prHifInfo, &pTxRing->cmdBlocks);
++		pTxRing->u4RingSize = 0;
++#endif
+ 		halWpdmaFreeRingDesc(prGlueInfo, &prHifInfo->TxDescRing[i]);
+ 	}
+ 
+@@ -2802,8 +2859,12 @@
+ 			prRxCell = &pRxRing->Cell[j];
+ 			/* reserved non-cache memory */
+ 			if (prRxCell->DmaBuf.fgIsCopyPath) {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++				memset(prRxCell, 0, sizeof(*prRxCell));
++#else
+ 				prRxCell->DmaBuf.AllocVa = NULL;
+ 				prRxCell->pPacket = NULL;
++#endif
+ 				continue;
+ 			}
+ 
+@@ -2821,6 +2882,10 @@
+ 			prRxCell->pPacket = NULL;
+ 		}
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++		halRecoveryFreeRxBlocks(prHifInfo, pRxRing);
++		pRxRing->u4RingSize = 0;
++#endif
+ 		halWpdmaFreeRingDesc(prGlueInfo, &prHifInfo->RxDescRing[i]);
+ 	}
+ }
+@@ -3129,6 +3194,7 @@
+ 			prMemOps->freeBuf(pBuffer, 0);
+ 		prTxRing->Cell[u4SwIdx].pBuffer = NULL;
+ 		prTxRing->Cell[u4SwIdx].pPacket = NULL;
++		prTxRing->Cell[u4SwIdx].PacketPa = 0;
+ 		prTxRing->u4UsedCnt--;
+ 
+ 		GLUE_INC_REF_CNT(
+@@ -3317,8 +3383,13 @@
+ 		goto unlock;
+ 	}
+ #endif /* CFG_SUPPORT_CONNAC2X == 1 */
+-	if (prMemOps->allocRuntimeMem)
++	if (prMemOps->allocRuntimeMem) {
+ 		pucSrc = prMemOps->allocRuntimeMem(u4TotalLen);
++		if (!pucSrc) {
++			ret = CMD_TX_RESULT_FAILED;
++			goto unlock;
++		}
++	}
+ 
+ 	if (prSwWfdmaInfo->fgIsEnSwWfdma) {
+ 		if (prSwWfdmaInfo->rOps.getCidx)
+@@ -3338,8 +3409,6 @@
+ 
+ 	pTxCell = &prTxRing->Cell[prTxRing->TxCpuIdx];
+ 	pTxD = (struct TXD_STRUCT *)pTxCell->AllocVa;
+-	pTxCell->pPacket = (void *)prCmdInfo;
+-	pTxCell->pBuffer = pucSrc;
+ 
+ 	DBGLOG(HAL, TRACE,
+ 		"Type: %u, cid: 0x%x, seq: %u, TxD[0x%p/%u] TxP[0x%p/%u]\n",
+@@ -3354,10 +3423,11 @@
+ 			       prCmdInfo->pucTxp, prCmdInfo->u4TxpLen)) {
+ 		if (prMemOps->freeBuf)
+ 			prMemOps->freeBuf(pucSrc, u4TotalLen);
+-		ASSERT(0);
+ 		ret = CMD_TX_RESULT_FAILED;
+ 		goto unlock;
+ 	}
++	pTxCell->pPacket = (void *)prCmdInfo;
++	pTxCell->pBuffer = pucSrc;
+ 
+ 	pTxD->SDPtr0 = (uint64_t)pTxCell->PacketPa & DMA_LOWER_32BITS_MASK;
+ #ifdef CONFIG_PHYS_ADDR_T_64BIT
+@@ -3533,6 +3603,20 @@
+ 	prAdapter = prGlueInfo->prAdapter;
+ 	prChipInfo = prAdapter->chip_info;
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (prToken != prFillToken || u4Idx || u4Num != 1)
++		return false;
++	/* MT6639's coherent TX payload starts after the device TX header. */
++	if (!prChipInfo->prTxDescOps->fillHifAppend ||
++	    (size_t)NIC_TX_DESC_AND_PADDING_LENGTH + prChipInfo->txd_append_size +
++	    prMsduInfo->u2FrameLength > prToken->u4DmaLength)
++		return false;
++	prChipInfo->prTxDescOps->fillHifAppend(prAdapter, prMsduInfo,
++		prToken->u4Token, prToken->rDmaAddr + NIC_TX_DESC_AND_PADDING_LENGTH +
++		prChipInfo->txd_append_size, 0, true, prToken->prPacket);
++	dma_wmb();
++	return halWpdmaFillTxRing(prGlueInfo, prToken);
++#endif
+ 	/* Update Tx descriptor */
+ 	halTxUpdateCutThroughDesc(prGlueInfo, prMsduInfo, prFillToken,
+ 				  prToken, u4Idx, fgIsLast);
+@@ -3667,6 +3751,9 @@
+ 
+ 	if (pucSrc == NULL || u4TotalLen == 0 ||
+ 	    prMsduInfo->u2FrameLength == 0) {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++invalid_msdu:
++#endif
+ 		DBGLOG(HAL, ERROR, "prSkb=0x%p, frameLen=%d\n",
+ 		       prSkb, prMsduInfo->u2FrameLength);
+ 
+@@ -3694,8 +3781,19 @@
+ 		prToken->ucWlanIndex = prMsduInfo->ucWlanIndex;
+ 
+ #if HIF_TX_PREALLOC_DATA_BUFFER
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++		if (u4TotalLen > prToken->u4DmaLength ||
++		    (size_t)NIC_TX_DESC_AND_PADDING_LENGTH +
++		    prAdapter->chip_info->txd_append_size +
++		    prMsduInfo->u2FrameLength > u4TotalLen ||
++		    skb_copy_bits(prSkb, 0, prToken->prPacket, u4TotalLen)) {
++			halReturnMsduToken(prAdapter, prToken->u4Token);
++			goto invalid_msdu;
++		}
++#else
+ 		if (prMemOps->copyTxData)
+ 			prMemOps->copyTxData(prToken, pucSrc, u4TotalLen);
++#endif
+ #else
+ 		prToken->prPacket = pucSrc;
+ 		prToken->u4DmaLength = u4TotalLen;
+@@ -4258,7 +4356,12 @@
+ #endif /* CFG_SUPPORT_HOST_OFFLOAD == 1 */
+ 
+ 			/* only reset TXD & RXD */
+-			halWpdmaAllocRing(prAdapter->prGlueInfo, false);
++			if (!halWpdmaAllocRing(prAdapter->prGlueInfo, false) &&
++			    IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
++				DBGLOG(HAL, ERROR, "SER: invalid persistent DMA ring\n");
++				GL_DEFAULT_RESET_TRIGGER(prAdapter, RST_SER_L1_FAIL);
++				return;
++			}
+ 			nicFreePendingTxMsduInfo(prAdapter, 0xFF,
+ 					MSDU_REMOVE_BY_ALL);
+ 			wlanClearPendingCommandQueue(prAdapter);
+--- a/os/linux/hif/common/hif_mem.c
++++ b/os/linux/hif/common/hif_mem.c
+@@ -511,10 +511,19 @@
+ {
+ 	struct RTMP_DMABUF *prDmaBuf = &prTxCell->DmaBuf;
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (!prDmaBuf->AllocVa || u4SrcLen1 > prDmaBuf->AllocSize ||
++	    u4SrcLen2 > prDmaBuf->AllocSize - u4SrcLen1 ||
++	    (u4SrcLen1 && !pucSrc1) || (u4SrcLen2 && !pucSrc2))
++		return false;
++#endif
+ 	memcpy(prDmaBuf->AllocVa, pucSrc1, u4SrcLen1);
+ 	if (pucSrc2 != NULL && u4SrcLen2 > 0)
+ 		memcpy(prDmaBuf->AllocVa + u4SrcLen1, pucSrc2, u4SrcLen2);
+ 	prTxCell->PacketPa = prDmaBuf->AllocPa;
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	dma_wmb();
++#endif
+ 
+ 	return true;
+ }
+@@ -525,6 +534,12 @@
+ 			 struct RTMP_DMABUF *prDmaBuf,
+ 			 uint8_t *pucDst, uint32_t u4Len)
+ {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	/* The destination capacity can exceed both the event and its DMA slice. */
++	if (pRxD->SDLen0 > prDmaBuf->AllocSize)
++		return false;
++	u4Len = min_t(uint32_t, u4Len, (uint32_t)pRxD->SDLen0);
++#endif
+ 	memcpy(pucDst, prDmaBuf->AllocVa, u4Len);
+ 
+ 	return true;
+@@ -557,6 +572,11 @@
+ 		return false;
+ 	}
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	if (u4Size > prDmaBuf->AllocSize || skb_is_nonlinear(prSkb) ||
++	    u4Size > skb_end_pointer(prSkb) - prSkb->data)
++		return false;
++#endif
+ 	if (u4Size > CFG_RX_MAX_PKT_SIZE) {
+ 		DBGLOG(RX, ERROR, "Rx Data too large[%u]\n", u4Size);
+ 		return false;
+@@ -607,9 +627,166 @@
+ 	prRxCell = &prRxRing->Cell[u4Idx];
+ 	prDmaBuf = &prRxCell->DmaBuf;
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	u4DumpLen = min_t(unsigned long, u4DumpLen, prRxCell->DmaBuf.AllocSize);
++#endif
+ 	if (prRxCell->pPacket)
+ 		DBGLOG_MEM32(HAL, INFO, prRxCell->pPacket, u4DumpLen);
+ }
++
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++/* Called during ring setup where the PCI DMA allocator can sleep and use CMA. */
++void halRecoveryAllocDesc(struct GL_HIF_INFO *hif, struct RTMP_DMABUF *buf,
++			  uint32_t ring)
++{
++	dma_addr_t dma;
++	void *va;
++
++	if (buf->AllocVa || !buf->AllocSize)
++		return;
++	va = dma_alloc_coherent(&hif->pdev->dev, buf->AllocSize, &dma, GFP_KERNEL);
++	if (!va || dma > DMA_BIT_MASK(32) ||
++	    buf->AllocSize - 1 > DMA_BIT_MASK(32) - dma) {
++		if (va)
++			dma_free_coherent(&hif->pdev->dev, buf->AllocSize, va, dma);
++		DBGLOG(HAL, ERROR, "ring %u: no 32-bit DMA buffer of %lu bytes\n",
++		       ring, buf->AllocSize);
++		return;
++	}
++	buf->AllocPa = dma;
++	buf->AllocVa = va;
++}
++
++/* Command cells and MSDU tokens have stable coherent slices until HIF shutdown. */
++#define PHT110_TX_SLOTS_PER_BLOCK 16
++static bool halRecoveryTxSlice(struct GL_HIF_INFO *hif,
++			       struct PHT110_TX_DMA_BLOCKS *pool,
++			       uint32_t slots, uint32_t index, size_t len,
++			       struct RTMP_DMABUF *slice)
++{
++	struct RTMP_DMABUF *block;
++	uint32_t count = DIV_ROUND_UP(slots, PHT110_TX_SLOTS_PER_BLOCK);
++	uint32_t group = index / PHT110_TX_SLOTS_PER_BLOCK;
++	size_t stride = ALIGN(len, 128), bytes, offset;
++
++	if (index >= slots || !len || len > HAL_TX_CMD_BUFF_SIZE)
++		return false;
++	if (!pool->blocks) {
++		pool->blocks = kcalloc(count, sizeof(*pool->blocks), GFP_KERNEL);
++		if (!pool->blocks)
++			return false;
++		pool->count = count;
++	}
++	if (pool->count != count)
++		return false;
++	block = &pool->blocks[group];
++	bytes = stride * min_t(uint32_t, PHT110_TX_SLOTS_PER_BLOCK,
++			       slots - group * PHT110_TX_SLOTS_PER_BLOCK);
++	if (!block->AllocVa) {
++		block->AllocSize = bytes;
++		halRecoveryAllocDesc(hif, block, group);
++	}
++	if (!block->AllocVa || block->AllocSize != bytes)
++		return false;
++	offset = stride * (index % PHT110_TX_SLOTS_PER_BLOCK);
++	slice->AllocSize = len;
++	slice->AllocVa = (uint8_t *)block->AllocVa + offset;
++	slice->AllocPa = block->AllocPa + offset;
++	return true;
++}
++
++bool halRecoveryAllocCmdCell(struct GL_HIF_INFO *hif, uint32_t ring, uint32_t slot)
++{
++	struct RTMP_TX_RING *tx = &hif->TxRing[ring];
++
++	if (ring != TX_RING_CMD && ring != TX_RING_FWDL)
++		return true;
++	return halRecoveryTxSlice(hif, &tx->cmdBlocks, tx->u4RingSize, slot,
++				  HAL_TX_CMD_BUFF_SIZE, &tx->Cell[slot].DmaBuf);
++}
++
++bool halRecoveryAllocToken(struct GL_HIF_INFO *hif, uint32_t index,
++			   struct MSDU_TOKEN_ENTRY *token)
++{
++	struct RTMP_DMABUF slice;
++
++	/* Use one default station credit window. Hardware retains its full rings. */
++	if (!halRecoveryTxSlice(hif, &hif->rTokenInfo.tokenBlocks,
++				HIF_DEFAULT_MIN_BSS_TX_CREDIT, index,
++				token->u4DmaLength, &slice))
++		return false;
++	token->prPacket = slice.AllocVa;
++	token->rDmaAddr = slice.AllocPa;
++	return true;
++}
++
++void halRecoveryFreeTxBlocks(struct GL_HIF_INFO *hif,
++			     struct PHT110_TX_DMA_BLOCKS *pool)
++{
++	uint32_t i;
++
++	for (i = 0; i < pool->count; i++)
++		halZeroCopyPathFreeDesc(hif, &pool->blocks[i]);
++	kfree(pool->blocks);
++	pool->blocks = NULL;
++	pool->count = 0;
++}
++
++/* Several frames share a multi-page DMA allocation. Keep its original tuple
++ * separately from the cells that the hardware recycles until ring teardown.
++ */
++#define PHT110_RX_CELLS_PER_BLOCK 16
++void *halRecoveryAllocRxBuf(struct GL_HIF_INFO *hif, struct RTMP_DMABUF *buf,
++			    uint32_t ring, uint32_t index)
++{
++	struct RTMP_RX_RING *rx;
++	struct RTMP_DMABUF *block;
++	uint32_t n, blockIndex = index / PHT110_RX_CELLS_PER_BLOCK;
++	size_t stride, offset, bytes;
++
++	if (ring >= ARRAY_SIZE(hif->RxRing))
++		return NULL;
++	rx = &hif->RxRing[ring];
++	if (!buf->AllocSize || buf->AllocSize > GENMASK(13, 0) ||
++	    index >= rx->u4RingSize || rx->u4RingSize > ARRAY_SIZE(rx->Cell))
++		return NULL;
++	n = DIV_ROUND_UP(rx->u4RingSize, PHT110_RX_CELLS_PER_BLOCK);
++	if (!rx->rxBlocks) {
++		rx->rxBlocks = kcalloc(n, sizeof(*rx->rxBlocks), GFP_KERNEL);
++		if (!rx->rxBlocks)
++			return NULL;
++		rx->rxBlockCount = n;
++	}
++	if (rx->rxBlockCount != n)
++		return NULL;
++	block = &rx->rxBlocks[blockIndex];
++	stride = ALIGN(buf->AllocSize, 128);
++	bytes = stride * min_t(uint32_t, PHT110_RX_CELLS_PER_BLOCK,
++			       rx->u4RingSize - blockIndex * PHT110_RX_CELLS_PER_BLOCK);
++	if (!block->AllocVa) {
++		block->AllocSize = bytes;
++		halRecoveryAllocDesc(hif, block, ring);
++	}
++	if (!block->AllocVa || block->AllocSize != bytes)
++		return NULL;
++	offset = (index % PHT110_RX_CELLS_PER_BLOCK) * stride;
++	buf->AllocVa = (uint8_t *)block->AllocVa + offset;
++	buf->AllocPa = block->AllocPa + offset;
++	buf->fgIsCopyPath = TRUE;
++	return buf->AllocVa;
++}
++
++void halRecoveryFreeRxBlocks(struct GL_HIF_INFO *hif, struct RTMP_RX_RING *ring)
++{
++	uint32_t i;
++
++	for (i = 0; i < ring->rxBlockCount; i++)
++		halZeroCopyPathFreeDesc(hif, &ring->rxBlocks[i]);
++	kfree(ring->rxBlocks);
++	ring->rxBlocks = NULL;
++	ring->rxBlockCount = 0;
++}
++#endif
+ 
+ void halZeroCopyPathAllocDesc(struct GL_HIF_INFO *prHifInfo,
+ 			  struct RTMP_DMABUF *prDescRing,
+--- a/os/linux/hif/common/include/hif_pdma.h
++++ b/os/linux/hif/common/include/hif_pdma.h
+@@ -527,7 +527,17 @@
+ 	struct MSDU_TOKEN_ENTRY *prToken;
+ };
+ 
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++struct PHT110_TX_DMA_BLOCKS {
++	struct RTMP_DMABUF *blocks;
++	uint32_t count;
++};
++#endif
++
+ struct RTMP_TX_RING {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	struct PHT110_TX_DMA_BLOCKS cmdBlocks;
++#endif
+ 	struct RTMP_DMACB Cell[TX_RING_SIZE];
+ 	uint32_t TxCpuIdx;
+ 	uint32_t TxDmaIdx;
+@@ -551,6 +561,10 @@
+ };
+ 
+ struct RTMP_RX_RING {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	struct RTMP_DMABUF *rxBlocks;
++	uint32_t rxBlockCount;
++#endif
+ 	struct RTMP_DMACB Cell[RX_RING_MAX_SIZE];
+ 	uint32_t RxCpuIdx;
+ 	uint32_t RxDmaIdx;
+@@ -636,6 +650,9 @@
+ #endif
+ 
+ struct MSDU_TOKEN_INFO {
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	struct PHT110_TX_DMA_BLOCKS tokenBlocks;
++#endif
+ 	uint32_t u4UsedCnt;
+ 	struct MSDU_TOKEN_ENTRY *aprTokenStack[HIF_TX_MSDU_TOKEN_NUM];
+ 	spinlock_t rTokenLock;
+@@ -1174,6 +1191,19 @@
+ void halCopyPathDumpRx(struct GL_HIF_INFO *prHifInfo,
+ 		       struct RTMP_RX_RING *prRxRing,
+ 		       uint32_t u4Idx, uint32_t u4DumpLen);
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++bool halRecoveryAllocCmdCell(struct GL_HIF_INFO *hif, uint32_t ring, uint32_t slot);
++bool halRecoveryAllocToken(struct GL_HIF_INFO *hif, uint32_t index,
++			   struct MSDU_TOKEN_ENTRY *token);
++void halRecoveryFreeTxBlocks(struct GL_HIF_INFO *hif,
++			     struct PHT110_TX_DMA_BLOCKS *pool);
++void halRecoveryAllocDesc(struct GL_HIF_INFO *hif, struct RTMP_DMABUF *buf,
++			  uint32_t ring);
++void *halRecoveryAllocRxBuf(struct GL_HIF_INFO *hif, struct RTMP_DMABUF *buf,
++			    uint32_t ring, uint32_t index);
++void halRecoveryFreeRxBlocks(struct GL_HIF_INFO *hif, struct RTMP_RX_RING *ring);
++#endif
++
+ void halZeroCopyPathAllocDesc(struct GL_HIF_INFO *prHifInfo,
+ 			  struct RTMP_DMABUF *prDescRing,
+ 			  uint32_t u4Num);
+--- a/os/linux/hif/common/kal_pdma.c
++++ b/os/linux/hif/common/kal_pdma.c
+@@ -1339,6 +1339,10 @@
+ 
+ 		kalUdelay(DMA_DONE_WAITING_TIME);
+ 	}
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	/* The device writes the payload and descriptor before returning ownership. */
++	dma_rmb();
++#endif
+ 	return true;
+ }
+ 
+@@ -1571,8 +1575,11 @@
+ 		return FALSE;
+ 	}
+ 
+-	if (prMemOps->allocRuntimeMem)
++	if (prMemOps->allocRuntimeMem) {
+ 		pucDst = prMemOps->allocRuntimeMem(u4Len);
++		if (!pucDst)
++			return FALSE;
++	}
+ 
+ 	if (prTxRing->TxCpuIdx >= prTxRing->u4RingSize) {
+ 		DBGLOG(HAL, ERROR, "Error TxCpuIdx[%u]\n", prTxRing->TxCpuIdx);
+@@ -1583,18 +1590,16 @@
+ 
+ 	pTxCell = &prTxRing->Cell[prTxRing->TxCpuIdx];
+ 	pTxD = (struct TXD_STRUCT *)pTxCell->AllocVa;
+-
+-	pTxCell->pPacket = NULL;
+-	pTxCell->pBuffer = pucDst;
+ 
+ 	if (prMemOps->copyCmd &&
+ 	    !prMemOps->copyCmd(prHifInfo, pTxCell, pucDst,
+ 			       pucBuf, u4Len, NULL, 0)) {
+ 		if (prMemOps->freeBuf)
+ 			prMemOps->freeBuf(pucDst, u4Len);
+-		ASSERT(0);
+-		return FALSE;
+-	}
++		return FALSE;
++	}
++	pTxCell->pPacket = NULL;
++	pTxCell->pBuffer = pucDst;
+ 
+ 	pTxD->LastSec0 = 1;
+ 	pTxD->LastSec1 = 0;
+@@ -2042,7 +2047,8 @@
+ 		KAL_HIF_TXRING_LOCK(prTxRing);
+ #endif /* !CFG_TX_DIRECT_VIA_HIF_THREAD */
+ 
+-		if (prChipInfo->ucMaxSwAmsduNum > 1)
++		if (!IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) &&
++		    prChipInfo->ucMaxSwAmsduNum > 1)
+ 			kalDevKickAmsduData(prGlueInfo, &rTempList);
+ 		else
+ 			kalDevKickMsduData(prGlueInfo, &rTempList);
+--- a/os/linux/hif/pcie/pcie.c
++++ b/os/linux/hif/pcie/pcie.c
+@@ -282,6 +282,7 @@
+ static u64 g_u8CsrOffset;
+ static u32 g_u4CsrSize;
+ static u_int8_t g_fgDriverProbed = FALSE;
++static bool recovery_platform_ready;
+ struct pci_dev *g_prDev;
+ 
+ /*******************************************************************************
+@@ -744,6 +745,14 @@
+ 
+ 	prChipInfo = prDriverData->chip_info;
+ 
++	/* The private Recovery driver uses coherent descriptors and streaming
++	 * packet buffers mapped by the PCI endpoint. Keep platform setup for
++	 * its CSR, EMI and board GPIOs without claiming the HIF carveout.
++	 */
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA))
++		return dma_set_mask_and_coherent(&pdev->dev,
++					DMA_BIT_MASK(prChipInfo->bus_info->u4DmaMask));
++
+ 	ret = halInitResvMem(pdev);
+ 	if (ret)
+ 		goto exit;
+@@ -878,8 +887,21 @@
+ 
+ 	axiSetupFwFlavor(pdev, prDriverData);
+ 
+-	if (!axiCsrIoremap(pdev))
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
++		struct resource *regs = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++		void __iomem *csr = devm_ioremap_resource(&pdev->dev, regs);
++
++		if (IS_ERR(csr)) {
++			ret = PTR_ERR(csr);
++			goto exit;
++		}
++		prChipInfo->HostCSRBaseAddress = csr;
++		prChipInfo->u4HostCsrOffset = regs->start;
++		prChipInfo->u4HostCsrSize = resource_size(regs);
++	} else if (!axiCsrIoremap(pdev)) {
++		ret = -ENXIO;
+ 		goto exit;
++	}
+ 
+ 	ret = axiDmaSetup(pdev, prDriverData);
+ 	if (ret)
+@@ -889,9 +911,11 @@
+ 	emi_mem_init(prChipInfo, pdev);
+ #endif
+ 
+-	ret = halAllocHifMem(pdev, prDriverData);
+-	if (ret)
+-		goto exit;
++	if (!IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
++		ret = halAllocHifMem(pdev, prDriverData);
++		if (ret)
++			goto exit;
++	}
+ 
+ #if (CFG_SUPPORT_RX_PAGE_POOL == 1) && (CFG_SUPPORT_DYNAMIC_PAGE_POOL == 0)
+ 	kalCreateHifSkbList(prChipInfo);
+@@ -908,6 +932,17 @@
+ #endif
+ 
+ exit:
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
++		if (ret) {
++#if (CFG_MTK_ANDROID_WMT == 1)
++			emi_mem_uninit(prChipInfo, pdev);
++#endif
++			prChipInfo->HostCSRBaseAddress = NULL;
++			platform_set_drvdata(pdev, NULL);
++			g_prPlatDev = NULL;
++		}
++		smp_store_release(&recovery_platform_ready, ret == 0);
++	}
+ 	DBGLOG(INIT, INFO, "mtk_axi_probe() done, ret: %d\n", ret);
+ 	return ret;
+ }
+@@ -920,10 +955,13 @@
+ 	struct mt66xx_chip_info *prChipInfo = prDriverData->chip_info;
+ #endif
+ 
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA))
++		smp_store_release(&recovery_platform_ready, false);
+ #if CFG_SUPPORT_THERMAL_QUERY
+ 	thermal_cbs_unregister(pdev);
+ #endif
+-	halFreeHifMem(pdev);
++	if (!IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA))
++		halFreeHifMem(pdev);
+ #if (CFG_MTK_ANDROID_WMT == 1)
+ 	emi_mem_uninit(prChipInfo, pdev);
+ #endif
+@@ -931,6 +969,12 @@
+ 	kalReleaseHifSkbList();
+ #endif
+ 	platform_set_drvdata(pdev, NULL);
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
++#if (CFG_MTK_ANDROID_WMT == 1)
++		prChipInfo->HostCSRBaseAddress = NULL;
++#endif
++		g_prPlatDev = NULL;
++	}
+ 	return 0;
+ }
+ 
+@@ -960,6 +1004,10 @@
+ 
+ 	ASSERT(pdev);
+ 	ASSERT(id);
++
++	if (IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA) &&
++	    !smp_load_acquire(&recovery_platform_ready))
++		return -EPROBE_DEFER;
+ 
+ 	prDriverData = (struct mt66xx_hif_driver_data *)id->driver_data;
+ 	prChipInfo = prDriverData->chip_info;
+@@ -1424,7 +1472,7 @@
+ 	prMemOps->dumpRx = halZeroCopyPathDumpRx;
+ #endif
+ 
+-	if (g_prPlatDev) {
++	if (g_prPlatDev && !IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)) {
+ 		DBGLOG(HAL, TRACE, "Use pre-alloc mem ops instead.\n");
+ 		prMemOps->allocTxDesc = halCopyPathAllocTxDesc;
+ 		prMemOps->allocRxDesc = halCopyPathAllocRxDesc;
+@@ -1503,7 +1551,22 @@
+ 
+ 	glPopulateMemOps(prChipInfo, prMemOps);
+ 
+-#if CFG_SUPPORT_DYNAMIC_PAGE_POOL
++#if IS_ENABLED(CFG_PHT110_RECOVERY_PCI_DMA)
++	prHif->u4RxDataRingSize = prBusInfo->rx_data_ring_prealloc_size;
++	glUpdateRxCopyMemOps(prMemOps);
++	prMemOps->allocTxDesc = halRecoveryAllocDesc;
++	prMemOps->allocRxDesc = halRecoveryAllocDesc;
++	prMemOps->allocRxDataBuf = halRecoveryAllocRxBuf;
++	prMemOps->allocRxEvtBuf = halRecoveryAllocRxBuf;
++	prMemOps->copyEvent = halCopyPathCopyEvent;
++	prMemOps->allocTxDataBuf = NULL;
++	prMemOps->allocRuntimeMem = NULL;
++	prMemOps->mapTxBuf = NULL;
++	prMemOps->unmapTxBuf = NULL;
++	prMemOps->freeBuf = NULL;
++	prMemOps->copyCmd = halCopyPathCopyCmd;
++	prMemOps->copyTxData = halCopyPathCopyTxData;
++#elif CFG_SUPPORT_DYNAMIC_PAGE_POOL
+ 	if (!kalCreateHifSkbList(prChipInfo)) {
+ 		DBGLOG(HAL, INFO,
+ 		       "Rx data ring using copy path. size[%u]->[%u].\n",

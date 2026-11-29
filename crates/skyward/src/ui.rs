@@ -91,19 +91,30 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
-        let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
-            .context("read /sys/class/backlight")?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
+    fn open(panel_index: usize) -> Result<Self> {
+        let mut dirs: Vec<PathBuf> = match fs::read_dir("/sys/class/backlight") {
+            Ok(entries) => entries.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>().context("read /sys/class/backlight")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).context("read /sys/class/backlight"),
+        };
         dirs.sort();
-        // Qualcomm panels expose panel0-backlight; take it when present.
-        let dir = dirs
-            .iter()
-            .find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight"))
-            .or(dirs.first())
-            .ok_or_else(|| anyhow!("no backlight device"))?
-            .clone();
+        let preferred_bl = format!("panel{panel_index}-backlight");
+        let dir = if !dirs.is_empty() {
+            dirs.iter()
+                .find(|d| d.file_name().is_some_and(|n| n == preferred_bl.as_str()))
+                .or_else(|| dirs.iter().find(|d| d.file_name().is_some_and(|n| n == "panel0-backlight")))
+                .or_else(|| dirs.get(panel_index))
+                .or_else(|| dirs.first())
+                .cloned()
+        } else {
+            let mut led_candidates = Vec::new();
+            if panel_index > 0 {
+                led_candidates.push(PathBuf::from(format!("/sys/class/leds/lcd-backlight{panel_index}")));
+            }
+            led_candidates.push(PathBuf::from("/sys/class/leds/lcd-backlight"));
+            led_candidates.into_iter().find(|p| p.join("brightness").exists())
+        }
+        .ok_or_else(|| anyhow!("no backlight device"))?;
         let read = |name: &str| -> Result<u32> {
             fs::read_to_string(dir.join(name))
                 .with_context(|| format!("read {}/{name}", dir.display()))?
@@ -111,16 +122,29 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max = read("max_brightness")?;
+        let top = normal_max(max).unwrap_or(if max == 4095 { 2047 } else { max });
         let level = read("brightness")?;
+        // Turn off any inactive panel backlights (such as a foldable cover
+        // screen backlight left on by the bootloader).
+        for other in dirs.iter().filter(|d| *d != &dir) {
+            let _ = fs::write(other.join("brightness"), "0");
+        }
+        for led in ["/sys/class/leds/lcd-backlight", "/sys/class/leds/lcd-backlight1", "/sys/class/leds/lcd-backlight2"] {
+            let led_dir = Path::new(led);
+            if led_dir != dir.as_path() && led_dir.join("brightness").exists() {
+                let _ = fs::write(led_dir.join("brightness"), "0");
+            }
+        }
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
 
     /// Light the panel at `level` of its normal maximum, or turn it off
-    /// with `None`. The file is written only when the raw level changes.
-    fn show(&mut self, level: Option<f32>) -> Result<()> {
+    /// with `None`. After a hardware power cycle, restore the requested
+    /// brightness even when it equals the cached value.
+    fn show(&mut self, level: Option<f32>, restore: bool) -> Result<()> {
         let raw = level.map_or(0, |v| ((v.clamp(0.0, 1.0) * self.top as f32).round() as u32).max(1));
-        if raw != self.level {
+        if restore || raw != self.level {
             fs::write(&self.path, raw.to_string()).with_context(|| format!("write {}", self.path.display()))?;
             eprintln!("backlight {raw}");
             self.level = raw;
@@ -138,10 +162,11 @@ impl Backlight {
 /// their factory tests drive the panel to, on the backlight's own scale:
 /// the 13 Ultra's panels give that level as well, and it comes to the same
 /// half of their range as the normal maximum they give.
-const NORMAL_MAX: [(&str, &str); 3] = [
+const NORMAL_MAX: [(&str, &str); 4] = [
     ("mi,normal-max-brightness-clone", "mi,max-brightness-clone"),
     ("mi,max-brightness-normal", "qcom,mdss-dsi-bl-max-level"),
     ("mi,mdss-dsi-fac-bl-max-level", "qcom,mdss-dsi-bl-max-level"),
+    ("vivo,panel-normal-max-brightness", "qcom,mdss-dsi-bl-max-level"),
 ];
 
 /// The raw backlight level, out of `max`, at the panel's normal maximum.
@@ -1043,16 +1068,36 @@ fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
 }
 
 /// The installed system, as the update server is told of it.
-fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Installed> {
+fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<skyward_net::release::Query> {
     let slot = info.slot.context("only an A/B phone is updated")?;
     let props = skyward_info::installed_props(slot)?;
     let prop = |name: &str| props.get(name).cloned().with_context(|| format!("the installed system says no {name}"));
-    Ok(Installed {
+    if let Some(vivo) = cfg.update.as_ref().and_then(|u| u.vivo.as_ref()) {
+        let version = props
+            .get(&cfg.device.os_version_prop)
+            .or_else(|| props.get("ro.vivo.default.version"))
+            .or_else(|| props.get("ro.build.display.id"))
+            .cloned()
+            .context("the installed system says no Vivo software version")?;
+        let sdk = props
+            .get("ro.build.version.sdk")
+            .cloned()
+            .unwrap_or_else(|| "37".into());
+        return Ok(skyward_net::release::Query::Vivo(skyward_net::release::VivoInstalled {
+            model: vivo.model.clone(),
+            hardware: vivo.hardware.clone(),
+            oem_projects: vivo.oem_projects.clone(),
+            vgc_cu: vivo.vgc_cu.clone(),
+            version,
+            sdk,
+        }));
+    }
+    Ok(skyward_net::release::Query::Xiaomi(Installed {
         device: prop("ro.product.mod_device")?,
         version: prop(&cfg.device.os_version_prop)?,
         android: prop("ro.build.version.release")?,
         unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
-    })
+    }))
 }
 
 /// Where `release`'s full package is downloaded to.
@@ -1113,7 +1158,7 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     let mut pages = Pages::open(cfg, programs, font, mono, request, start, dump)?;
     pages.begin()?;
     // The phone sleeps while its screen is off and nothing needs it awake.
-    let sleeper = Sleeper::start()?;
+    let sleeper = Sleeper::start(cfg.device.suspend)?;
     // A uevent may be a charger or a computer attached or taken away: the
     // battery is read at once, and the phone stays awake until it is.
     let uevents = uevent::Listener::open()?;
@@ -1259,7 +1304,7 @@ impl<'a> Pages<'a> {
         untaken(&mut unread.battery, "the battery", battery.as_ref().err())?;
         let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        let mut surface = KmsSurface::open("/dev/dri/card0", cfg.display.blocking_power_modeset)?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1267,17 +1312,18 @@ impl<'a> Pages<'a> {
         // panel rested then, so the panel is put to rest and woken with a dark
         // frame, as every later wake wakes it, before the touchscreen is taken
         // in and told its settings: a controller at rest answers none of them.
-        if skyward_sys::runs_again() {
+        if skyward_sys::runs_again() && cfg.display.crtc_off {
             surface.rest()?;
             surface.present(&Canvas::new(w, h))?;
             surface.settle()?;
         }
         eprintln!("display {}", surface.describe());
-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
+        let panel_index = surface.panel_index();
+        let inputs = Inputs::open(w, h, panel_index, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
         let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
-        let backlight = Backlight::open()?;
+        let backlight = Backlight::open(panel_index)?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
@@ -1369,7 +1415,7 @@ impl<'a> Pages<'a> {
         // partitions in both slots, which a switch writes.
         let by_name = Path::new(skyward_block::BY_NAME);
         let both = |base: &str| -> Result<bool> { Ok(by_name.join(format!("{base}_a")).try_exists()? && by_name.join(format!("{base}_b")).try_exists()?) };
-        app.state.recovery_partitions = both("recovery")?;
+        app.state.recovery_partitions = both("recovery")? || both("vendor_boot")?;
         app.state.dual_boot = app.state.recovery_partitions && both("boot")? && both("init_boot")?;
         // The second system's work; the systems are read at once, for the home
         // page to name the one that starts, once a switch cut off before is
@@ -1719,6 +1765,22 @@ impl<'a> Pages<'a> {
     /// lit, and whether a frame was shown.
     fn show(&mut self, now: u64) -> Result<(bool, bool)> {
         let panel = self.app.panel(now);
+        let just_blanked = panel.is_none() && !self.blanked;
+        let direct_power = self.cfg.display.blocking_power_modeset && self.cfg.display.crtc_off;
+        if direct_power && panel.is_none() {
+            if just_blanked {
+                let _ = skyward_sys::kmsg("display: starting synchronous panel power-off");
+                self.surface.turn_off()?;
+                self.rested_at = None;
+                self.blanked = true;
+                let _ = skyward_sys::kmsg("display: panel off, listening for wake input");
+            }
+            return Ok((false, false));
+        }
+        let restoring = direct_power && self.blanked && panel.is_some();
+        if restoring {
+            let _ = skyward_sys::kmsg("display: wake received, restoring panel and framebuffer");
+        }
         let mut shown = false;
         if panel.is_some() {
             // A display turned off comes on again with a frame drawn for it.
@@ -1733,7 +1795,7 @@ impl<'a> Pages<'a> {
                 shown = true;
             }
             self.blanked = false;
-        } else if !self.blanked {
+        } else if just_blanked {
             // Black out the panel's frame memory before the backlight goes
             // to 0 and the display off, so an OLED that floors the backlight
             // above zero rather than cutting it shows nothing as it goes off.
@@ -1745,21 +1807,33 @@ impl<'a> Pages<'a> {
         // After the frame is on the panel, so a panel coming back on lights
         // with what it should show now, never with what it showed when it
         // went off.
-        if self.backlight.level == 0 && panel.is_some() {
+        let waking = restoring || (self.backlight.level == 0 && panel.is_some());
+        if waking {
             self.surface.settle()?;
         }
-        self.backlight.show(panel)?;
+        self.backlight.show(panel, restoring)?;
+        if waking || just_blanked {
+            // Command-mode display drivers such as mediatek-drm queue MIPI DCS
+            // backlight updates behind a CMDQ frame-done event (`cmdq_pkt_wfe`):
+            // presenting one frame after writing `brightness` flushes wake-up
+            // brightness immediately and drains `DBV = 0` before `turn_off()`.
+            self.surface.present(&self.screen)?;
+            self.surface.settle()?;
+        }
+        if restoring {
+            let _ = skyward_sys::kmsg("display: wake frame and backlight restored");
+        }
         if panel.is_some() {
             // Lit, a panel that came on again switches to its fastest
             // refresh.
             self.surface.speed_up()?;
             self.rested_at = None;
-        } else if self.surface.is_on() {
+        } else if self.cfg.display.crtc_off && self.surface.is_on() {
             // With the backlight off, the panel rests, and the touch
             // controller following it stops drawing power.
             self.surface.rest()?;
-            self.rested_at = Some(Instant::now());
-        } else if self.rested_at.is_some_and(|at| at.elapsed() >= REST) {
+            self.rested_at = (!self.surface.is_off()).then_some(Instant::now());
+        } else if self.cfg.display.crtc_off && self.rested_at.is_some_and(|at| at.elapsed() >= REST) {
             // Rested long enough, the display goes off: the panel and the
             // display processor feeding it stop drawing power.
             self.surface.turn_off()?;
@@ -1862,7 +1936,8 @@ impl<'a> Pages<'a> {
             Some(sh) => !sh.waiting()?,
             None => false,
         };
-        Ok(self.surface.is_off()
+        Ok(self.cfg.device.suspend
+            && self.surface.is_off()
             && !busy
             && !self.fastboot
             && !self.sideloading

@@ -5,7 +5,7 @@ use skyward_config::Strength;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const EV_FF: u16 = 0x15;
 const FF_PERIODIC: u16 = 0x51;
 const FF_CUSTOM: u16 = 0x5d;
+
+const SYSFS_VIBRATOR: &str = "/sys/class/leds/vibrator";
 
 /// The ticks play at this share of the drive the driver gives samples at in
 /// full, whatever the slider says: the 17 Ultra's own system plays them at
@@ -23,23 +25,30 @@ const TICKS_STRENGTH: f32 = 0.415;
 /// before taking them away brakes it.
 const TICKS_REST: Duration = Duration::from_millis(40);
 
-/// The vibration motor, played through the kernel's force-feedback
-/// events. The driver fills its queue with a made click's samples as the
-/// click is loaded, refilling it for no second play, and keeps the click
-/// playing after its samples have run out, even when told to stop, until
-/// the click is taken away. So each click is loaded as it is played, at the
-/// strength the slider gives, and taken away once it has played out.
+/// The vibration motor, played either through the kernel's force-feedback
+/// events or through an Awinic/OPlus `/sys/class/leds/vibrator` LED class
+/// node on phones whose driver exposes no force-feedback input device.
 pub struct Haptics {
-    dev: File,
-    click: Click,
-    ticks: Click,
     strength: Strength,
-    /// Whether the driver is given the strength in the samples it plays.
-    scale_samples: bool,
-    /// The click playing, by its slot and its count, until it is taken
-    /// away; a click taken away early by the next is not taken away again.
-    playing: Arc<Mutex<Option<(i16, u64)>>>,
-    clicks: u64,
+    backend: Backend,
+}
+
+enum Backend {
+    ForceFeedback {
+        dev: File,
+        click: Click,
+        ticks: Click,
+        /// Whether the driver is given the strength in the samples it plays.
+        scale_samples: bool,
+        /// The click playing, by its slot and its count, until it is taken
+        /// away; a click taken away early by the next is not taken away again.
+        playing: Arc<Mutex<Option<(i16, u64)>>>,
+        clicks: u64,
+    },
+    SysfsVibrator {
+        dir: PathBuf,
+        click_index: Option<i16>,
+    },
 }
 
 /// What a click is.
@@ -53,24 +62,48 @@ enum Click {
 }
 
 impl Haptics {
-    /// The force-feedback device and the configured click. Loading a click
-    /// fills the driver's queue with what it plays, so the click is loaded
-    /// only as it is played.
+    /// Open the vibration motor (preferring `EV_FF`, falling back to
+    /// `/sys/class/leds/vibrator`) and prepare its click and ticks.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
-        let (path, dev) = motor()?;
         let hz = resonance(&cfg.resonance)?;
-        let click = match cfg.click {
-            Some(id) => {
-                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Kept(id)
+        match motor() {
+            Ok((path, dev)) => {
+                let click = match cfg.click {
+                    Some(id) => {
+                        eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
+                        Click::Kept(id)
+                    }
+                    None => {
+                        eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+                        Click::Samples { data: made(hz), rate: RATE }
+                    }
+                };
+                let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
+                Ok(Haptics {
+                    strength: cfg.strength,
+                    backend: Backend::ForceFeedback {
+                        dev,
+                        click,
+                        ticks,
+                        scale_samples: cfg.scale_samples,
+                        playing: Arc::new(Mutex::new(None)),
+                        clicks: 0,
+                    },
+                })
             }
-            None => {
-                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Samples { data: made(hz), rate: RATE }
+            Err(ff_err) => {
+                let dir = PathBuf::from(SYSFS_VIBRATOR);
+                if dir.join("activate").exists() || dir.join("oplus_activate").exists() {
+                    eprintln!("haptics {}: sysfs LED vibrator (motor resonance {hz} Hz)", dir.display());
+                    Ok(Haptics {
+                        strength: cfg.strength,
+                        backend: Backend::SysfsVibrator { dir, click_index: cfg.click },
+                    })
+                } else {
+                    Err(ff_err)
+                }
             }
-        };
-        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
-        Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+        }
     }
 
     /// One short click at the strength the slider's `position` gives, after
@@ -88,34 +121,81 @@ impl Haptics {
     /// Play the ticks, or else the click, at `share` of its full strength,
     /// after taking away what still plays.
     fn start(&mut self, ticks: bool, share: f32) -> Result<Duration> {
-        let mut playing = self.playing.lock().expect("no thread panics while it holds the click playing");
-        if let Some((slot, _)) = playing.take() {
-            erase(&self.dev, slot).context("take away the click still playing")?;
-        }
-        let effect = if ticks { &self.ticks } else { &self.click };
-        let loaded = upload(&self.dev, effect, share, self.scale_samples).context("load the click")?;
-        play(&mut self.dev, loaded.slot).context("play the click")?;
-        self.clicks += 1;
-        let this = (loaded.slot, self.clicks);
-        *playing = Some(this);
-        drop(playing);
-        let dev = self.dev.try_clone().context("share the motor")?;
-        let length = loaded.length + if ticks { TICKS_REST } else { Duration::ZERO };
-        // Timed from now: a thread may wait a while before it first runs.
-        let until = Instant::now() + length;
-        let playing = self.playing.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(until.saturating_duration_since(Instant::now()));
-            let mut playing = playing.lock().expect("no thread panics while it holds the click playing");
-            if *playing == Some(this) {
-                *playing = None;
-                if let Err(e) = erase(&dev, this.0) {
-                    eprintln!("take away the click: {e}");
+        match &mut self.backend {
+            Backend::ForceFeedback { dev, click, ticks: ticks_wave, scale_samples, playing, clicks } => {
+                let mut guard = playing.lock().expect("no thread panics while it holds the click playing");
+                if let Some((slot, _)) = guard.take() {
+                    erase(dev, slot).context("take away the click still playing")?;
                 }
+                let effect = if ticks { &*ticks_wave } else { &*click };
+                let loaded = upload(dev, effect, share, *scale_samples).context("load the click")?;
+                play(dev, loaded.slot).context("play the click")?;
+                *clicks += 1;
+                let this = (loaded.slot, *clicks);
+                *guard = Some(this);
+                drop(guard);
+                let dev_clone = dev.try_clone().context("share the motor")?;
+                let length = loaded.length + if ticks { TICKS_REST } else { Duration::ZERO };
+                // Timed from now: a thread may wait a while before it first runs.
+                let until = Instant::now() + length;
+                let playing_clone = playing.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                    let mut guard = playing_clone.lock().expect("no thread panics while it holds the click playing");
+                    if *guard == Some(this) {
+                        *guard = None;
+                        if let Err(e) = erase(&dev_clone, this.0) {
+                            eprintln!("take away the click: {e}");
+                        }
+                    }
+                });
+                Ok(length)
             }
-        });
-        Ok(length)
+            Backend::SysfsVibrator { dir, click_index } => {
+                play_sysfs(dir, *click_index, ticks, share)
+            }
+        }
     }
+}
+
+fn play_sysfs(dir: &Path, click_index: Option<i16>, ticks: bool, share: f32) -> Result<Duration> {
+    let gain_val = ((share.clamp(0.0, 1.0) * 128.0).round() as u32).clamp(16, 128);
+    let gain_path = dir.join("gain");
+    if gain_path.exists() {
+        let _ = fs::write(&gain_path, gain_val.to_string());
+    }
+    let duration_node = if dir.join("oplus_duration").exists() {
+        dir.join("oplus_duration")
+    } else {
+        dir.join("duration")
+    };
+    let activate_node = if dir.join("oplus_activate").exists() {
+        dir.join("oplus_activate")
+    } else {
+        dir.join("activate")
+    };
+    if ticks {
+        let _ = fs::write(&activate_node, "0");
+        fs::write(&duration_node, "10").with_context(|| format!("write {}", duration_node.display()))?;
+        fs::write(&activate_node, "1").with_context(|| format!("write {}", activate_node.display()))?;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(45));
+            let _ = fs::write(&duration_node, "10");
+            let _ = fs::write(&activate_node, "1");
+        });
+        return Ok(Duration::from_millis(55));
+    }
+    let _ = fs::write(&activate_node, "0");
+    if let Some(idx) = click_index.filter(|&i| i > 0)
+        && dir.join("index").exists()
+    {
+        fs::write(dir.join("index"), idx.to_string()).context("write vibrator waveform index")?;
+        fs::write(&activate_node, "1").with_context(|| format!("write {}", activate_node.display()))?;
+        return Ok(Duration::from_millis(12));
+    }
+    fs::write(&duration_node, "12").with_context(|| format!("write {}", duration_node.display()))?;
+    fs::write(&activate_node, "1").with_context(|| format!("write {}", activate_node.display()))?;
+    Ok(Duration::from_millis(12))
 }
 
 /// Play the configured click once at the slider's `position`, or else the
@@ -151,13 +231,24 @@ fn takes_periodic(dev: &RawDevice) -> bool {
     dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_PERIODIC))
 }
 
+/// Parse a motor's resonant frequency text into hertz: drivers report either
+/// tenths of a hertz (`"1724"`, `"1755"`) or whole/decimal hertz (`"134 Hz"`,
+/// `"134.8"`). LRA motors resonate below 500 Hz, so values `>= 500` are tenths.
+fn parse_resonance(text: &str, file: &str) -> Result<f32> {
+    let raw: f32 = text
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .with_context(|| format!("{file} holds {text:?}"))?;
+    ensure!(raw > 0.0 && raw.is_finite(), "{file} says the motor swings at 0 Hz");
+    Ok(if raw >= 500.0 { raw / 10.0 } else { raw })
+}
+
 /// The motor's resonant frequency in hertz, from the file the driver says
-/// it in, in tenths of a hertz.
+/// it in.
 fn resonance(file: &str) -> Result<f32> {
     let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
-    let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
-    ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
-    Ok(tenths as f32 / 10.0)
+    parse_resonance(&text, file)
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and
@@ -264,4 +355,18 @@ fn erase(dev: &File, id: i16) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resonance_reads_both_tenths_of_a_hertz_and_whole_hertz() {
+        assert!((parse_resonance("1724\n", "f").unwrap() - 172.4).abs() < 0.01);
+        assert!((parse_resonance("1755\n", "f").unwrap() - 175.5).abs() < 0.01);
+        assert!((parse_resonance("134 Hz\n", "f").unwrap() - 134.0).abs() < 0.01);
+        assert!((parse_resonance("134.8\n", "f").unwrap() - 134.8).abs() < 0.01);
+        assert!(parse_resonance("0\n", "f").is_err());
+    }
 }

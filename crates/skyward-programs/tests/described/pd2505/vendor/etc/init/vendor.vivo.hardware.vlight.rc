@@ -1,0 +1,16 @@
+on boot
+    chown system system /dev/vlight
+    chmod 0666 /dev/vlight
+    chown system system /dev/blight
+    chmod 0664 /dev/blight
+
+    chown system system /dev/vlight0
+    chmod 0666 /dev/vlight0
+    chown system system /dev/vlight1
+    chmod 0664 /dev/vlight1
+
+service vendor.vlight-default /vendor/bin/hw/vendor.vivo.hardware.vlight-service
+    interface aidl vendor.vivo.hardware.vlight.IVlight/default
+    class hal
+    user system
+    group system

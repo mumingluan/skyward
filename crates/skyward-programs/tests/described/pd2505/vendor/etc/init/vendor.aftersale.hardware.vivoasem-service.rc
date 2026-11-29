@@ -1,0 +1,14 @@
+service vivoasem-hal-1 /vendor/bin/hw/vendor.aftersale.hardware.vivoasem-service
+    class hal
+    user root
+    group system radio audio drmrpc nfc camera root
+    interface aidl vendor.aftersale.hardware.vivoasem.IVivoASEm/default
+    oneshot
+
+
+on property:vendor.vivo_as_em_rework.end=yes && property:sys.vivo.aftersale.service.enabled=
+    stop vivoasem-hal-1
+
+on property:sys.vivo.aftersale.service.enabled=yes
+    start vivoasem-hal-1
+

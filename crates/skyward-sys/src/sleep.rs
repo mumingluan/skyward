@@ -57,47 +57,52 @@ pub struct Sleeper {
 }
 
 impl Sleeper {
-    pub fn start() -> Result<Sleeper> {
-        fs::write(MEM_SLEEP, "s2idle").with_context(|| format!("write s2idle to {MEM_SLEEP}"))?;
+    pub fn start(enabled: bool) -> Result<Sleeper> {
+        let can_suspend = enabled && power_key_wakes();
+        if can_suspend {
+            fs::write(MEM_SLEEP, "s2idle").with_context(|| format!("write s2idle to {MEM_SLEEP}"))?;
+        }
         let (tell, told) = worker::telling().context("make the sleeper's wake pipe")?;
         let leave = Arc::new((Mutex::new(Leave { allowed: false, not_before: Instant::now() }), Condvar::new()));
         let shared = leave.clone();
-        thread::Builder::new()
-            .name("sleeper".into())
-            .spawn(move || {
-                let mut retry = RETRY_FIRST;
-                loop {
-                    let (lock, cvar) = &*shared;
-                    {
-                        let mut l = lock.lock().expect("the sleeper's leave is not held by a thread that panicked");
-                        while !l.allowed || Instant::now() < l.not_before {
-                            l = if l.allowed {
-                                let left = l.not_before.saturating_duration_since(Instant::now());
-                                cvar.wait_timeout(l, left).expect("the sleeper's leave is not held by a thread that panicked").0
-                            } else {
-                                cvar.wait(l).expect("the sleeper's leave is not held by a thread that panicked")
-                            };
-                        }
-                    }
-                    let slept = sleep(|| lock.lock().expect("the sleeper's leave is not held by a thread that panicked").allowed);
-                    let Some(slept) = slept else { continue };
-                    {
-                        let mut l = lock.lock().expect("the sleeper's leave is not held by a thread that panicked");
-                        l.allowed = false;
-                        match &slept {
-                            Slept::Woke => retry = RETRY_FIRST,
-                            Slept::Refused(_) => {
-                                l.not_before = Instant::now() + retry;
-                                retry = (retry * 2).min(RETRY_MOST);
+        if can_suspend {
+            thread::Builder::new()
+                .name("sleeper".into())
+                .spawn(move || {
+                    let mut retry = RETRY_FIRST;
+                    loop {
+                        let (lock, cvar) = &*shared;
+                        {
+                            let mut l = lock.lock().expect("the sleeper's leave is not held by a thread that panicked");
+                            while !l.allowed || Instant::now() < l.not_before {
+                                l = if l.allowed {
+                                    let left = l.not_before.saturating_duration_since(Instant::now());
+                                    cvar.wait_timeout(l, left).expect("the sleeper's leave is not held by a thread that panicked").0
+                                } else {
+                                    cvar.wait(l).expect("the sleeper's leave is not held by a thread that panicked")
+                                };
                             }
                         }
+                        let slept = sleep(|| lock.lock().expect("the sleeper's leave is not held by a thread that panicked").allowed);
+                        let Some(slept) = slept else { continue };
+                        {
+                            let mut l = lock.lock().expect("the sleeper's leave is not held by a thread that panicked");
+                            l.allowed = false;
+                            match &slept {
+                                Slept::Woke => retry = RETRY_FIRST,
+                                Slept::Refused(_) => {
+                                    l.not_before = Instant::now() + retry;
+                                    retry = (retry * 2).min(RETRY_MOST);
+                                }
+                            }
+                        }
+                        // The screen's loop only stops listening once the
+                        // recovery ends.
+                        tell.tell(slept);
                     }
-                    // The screen's loop only stops listening once the
-                    // recovery ends.
-                    tell.tell(slept);
-                }
-            })
-            .context("start the sleeper")?;
+                })
+                .context("start the sleeper")?;
+        }
         Ok(Sleeper { leave, told })
     }
 
@@ -175,4 +180,58 @@ fn sleep(allowed: impl Fn() -> bool) -> Option<Slept> {
         Ok(()) => Slept::Woke,
         Err(e) => Slept::Refused(format!("the kernel would not suspend: {e}")),
     })
+}
+
+/// Linux input event code `KEY_POWER` (`116`).
+const KEY_POWER: usize = 116;
+
+/// Whether a kernel input device that reports [`KEY_POWER`] has wakeup enabled
+/// on itself or an ancestor device in `/sys/devices`, so suspending the kernel
+/// can still be woken by pressing the power button.
+fn power_key_wakes() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/input") else { return false };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("input") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(mask) = fs::read_to_string(path.join("capabilities/key")) else { continue };
+        if !has_key_bit(&mask, KEY_POWER) {
+            continue;
+        }
+        let Ok(real) = fs::canonicalize(path.join("device")) else { continue };
+        for anc in real.ancestors() {
+            if let Ok(state) = fs::read_to_string(anc.join("power/wakeup"))
+                && state.trim() == "enabled"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `mask` (space-separated hex `unsigned long` words printed from most
+/// significant to least significant on 64-bit kernels) has bit `code` set.
+fn has_key_bit(mask: &str, code: usize) -> bool {
+    let words: Vec<&str> = mask.split_whitespace().collect();
+    let word_idx = code / 64;
+    let bit_idx = code % 64;
+    let Some(hex) = words.iter().rev().nth(word_idx) else { return false };
+    u64::from_str_radix(hex, 16).is_ok_and(|w| (w & (1u64 << bit_idx)) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_power_key_capability_mask() {
+        // mtk-pmic-keys (KEY_VOLUMEUP = 115, KEY_POWER = 116):
+        assert!(has_key_bit("18000000000000 0\n", KEY_POWER));
+        // mtk-kpd (KEY_VOLUMEDOWN = 114 only):
+        assert!(!has_key_bit("4000000000000 0\n", KEY_POWER));
+        assert!(!has_key_bit("0\n", KEY_POWER));
+    }
 }

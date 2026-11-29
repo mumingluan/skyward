@@ -10,7 +10,7 @@ use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, S
 use skyward_net::github::{self, Build, Newest};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
-use skyward_net::release::{self, Installed, Release, Unanswered};
+use skyward_net::release::{self, Query, Release, Unanswered};
 use skyward_vab::Slot;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -34,10 +34,10 @@ pub enum Task {
     /// Ask `server` for the newest system for `installed`. Where that
     /// fails, `probe`, the page that tells whether the network joined
     /// reaches the internet, says whether the network is why.
-    Check { server: String, probe: String, installed: Installed },
+    Check { server: String, probe: String, installed: Query },
     /// Download `release`'s full package to `path`; `server` is asked again
     /// for where it is when the addresses it gave have run out.
-    Download { server: String, installed: Installed, release: Release, path: PathBuf },
+    Download { server: String, installed: Query, release: Release, path: PathBuf },
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
@@ -101,8 +101,10 @@ impl Worker {
                 Task::Check { server, probe, installed } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let mut answer = release::ask(&a, &server, &installed).map_err(|e| unanswered(&e, &server, &probe, &servers));
-                    if let Ok(Some(r)) = &mut answer {
+                    let mut answer = release::ask_query(&a, &server, &installed).map_err(|e| unanswered(&e, &server, &probe, &servers));
+                    if let Ok(Some(r)) = &mut answer
+                        && r.length.is_none()
+                    {
                         match release::length(&a, &r.urls[0]) {
                             Ok(length) => r.length = Some(length),
                             Err(e) => {
@@ -122,8 +124,8 @@ impl Worker {
                             return Again::Retry;
                         }
                         asked_again = true;
-                        match release::ask(a, &server, &installed) {
-                            Ok(Some(fresh)) if fresh.md5 == release.md5 => Again::From(fresh.urls),
+                        match release::ask_query(a, &server, &installed) {
+                            Ok(Some(fresh)) if fresh.md5 == release.md5 && fresh.length == release.length => Again::From(fresh.urls),
                             Ok(_) => Again::End(End::Failed(Failure::Changed)),
                             Err(again) => {
                                 let _ = skyward_sys::kmsg(&format!("asking where {} is: {again:#}", release.name));

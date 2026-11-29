@@ -13,9 +13,10 @@ use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,7 +107,18 @@ impl Worker {
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station {
+                cfg,
+                modules,
+                libraries,
+                servers,
+                state: Wlan::default(),
+                running: None,
+                pre_ready: false,
+                driver_ready: false,
+                back,
+                tell,
+            };
             s.run(&asked);
         })?;
         Ok(Worker { inbox, worker })
@@ -200,6 +212,8 @@ struct Station {
     servers: Servers,
     state: Wlan,
     running: Option<Running>,
+    pre_ready: bool,
+    driver_ready: bool,
     /// What a thread asking for an address, or looking how far the
     /// network reaches, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -297,8 +311,10 @@ impl Station {
         }
     }
 
-    fn start(&self) -> Result<Running> {
-        bring_up(&self.cfg, &self.modules)?;
+    fn start(&mut self) -> Result<Running> {
+        let _ = skyward_sys::kmsg(&format!("bringing up WLAN on {}", self.cfg.interface));
+        bring_up(&self.cfg, &self.modules, self.libraries.as_deref(), &mut self.pre_ready, &mut self.driver_ready)?;
+        let _ = skyward_sys::kmsg(&format!("starting {} on {}", self.cfg.supplicant, self.cfg.interface));
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -316,6 +332,7 @@ impl Station {
             }
         };
         let mac = iface::hardware_address(&self.cfg.interface)?;
+        let _ = skyward_sys::kmsg(&format!("WLAN is up on {}", self.cfg.interface));
         Ok(Running {
             child,
             control,
@@ -339,6 +356,11 @@ impl Station {
         }
         if let Err(e) = iface::set_up(&self.cfg.interface, false) {
             let _ = skyward_sys::kmsg(&format!("{e:#}"));
+        }
+        for w in &self.cfg.off_writes {
+            if let Err(e) = fs::write(&w.path, &w.value) {
+                let _ = skyward_sys::kmsg(&format!("write {} to {}: {e}", w.value, w.path));
+            }
         }
         self.state = Wlan::default();
     }
@@ -622,18 +644,67 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
+fn bring_up(cfg: &Config, modules: &[PathBuf], libraries: Option<&Path>, pre_ready: &mut bool, driver_ready: &mut bool) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
-    if !net.exists() {
+    let was_present = net.exists();
+    if !was_present {
         for file in &cfg.firmware {
             place(file)?;
         }
-        for path in skyward_modules::load(modules, &cfg.modules)? {
-            skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+        for p in &cfg.properties {
+            skyward_sys::set_prop(&p.property, &p.value)?;
         }
+        if !*pre_ready {
+            if !cfg.pre_modules.is_empty() {
+                for path in skyward_modules::load(modules, &cfg.pre_modules)? {
+                    skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+                }
+                thread::sleep(Duration::from_millis(50));
+                let _ = skyward_sys::ueventd::apply();
+            }
+            if !cfg.pre_services.is_empty() && skyward_sys::prop("vendor.connsys.driver.ready").as_deref() != Some("yes") {
+                let started: Vec<_> = cfg.pre_services.iter().cloned().map(skyward_programs::secure::Started::from).collect();
+                crate::services::start(&started, libraries)?;
+            }
+            *pre_ready = true;
+        }
+        if !*driver_ready {
+            // Open before loading modules: attaching the UART starts calibration.
+            let precal = if cfg.wait_connv3_precal {
+                fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/kmsg")
+                    .and_then(|mut file| { file.seek(SeekFrom::End(0))?; Ok(file) }).ok()
+            } else {
+                None
+            };
+            if !cfg.modules.is_empty() {
+                for path in skyward_modules::load(modules, &cfg.modules)? {
+                    skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
+                }
+                thread::sleep(Duration::from_millis(50));
+                let _ = skyward_sys::ueventd::apply();
+            }
+            if !cfg.services.is_empty() {
+                let started: Vec<_> = cfg.services.iter().cloned().map(skyward_programs::secure::Started::from).collect();
+                crate::services::start(&started, libraries)?;
+                if Path::new("/proc/stpbt").exists() {
+                    wait_btmtk_cif_ready()?;
+                }
+            }
+            if cfg.wait_connv3_precal {
+                wait_connv3_precal(precal)?;
+            }
+            *driver_ready = true;
+        }
+    }
+    if !was_present || !cfg.off_writes.is_empty() {
         for w in &cfg.writes {
+            skyward_sys::wait_file(Path::new(&w.path), Duration::from_secs(5))
+                .with_context(|| format!("wait for {}", w.path))?;
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            let _ = skyward_sys::kmsg(&format!("wrote {:?} to {}", w.value, w.path));
         }
+    }
+    if !net.exists() {
         let until = Instant::now() + INTERFACE_WAIT;
         while !net.exists() {
             ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
@@ -641,6 +712,70 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         }
     }
     iface::set_up(&cfg.interface, true)
+}
+
+/// ConnV3 runs the first calibration asynchronously. Starting WMT's ten
+/// second timer while BT is calibrating leaves too little time for PCI probe.
+fn wait_connv3_precal(mut events: Option<fs::File>) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut record = [0u8; 8192];
+    while Instant::now() < until {
+        let Some(file) = &mut events else {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+            break;
+        };
+        match file.read(&mut record) {
+            Ok(0) => events = None,
+            Ok(n) => {
+                let msg = String::from_utf8_lossy(&record[..n]);
+                if let Some(result) = connv3_precal_result(&msg) {
+                    // The vendor worker returns -2 when its configured
+                    // calibration mode explicitly skips this invocation.
+                    ensure!(matches!(result, 0 | -2), "ConnV3 pre-calibration failed ({result})");
+                    let _ = skyward_sys::kmsg(&format!("ConnV3 pre-calibration finished before WLAN power-on (ret={result})"));
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(50)),
+            // A kernel log overrun advances this independent reader to the
+            // oldest available record. Other readers are unaffected.
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) || e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => events = None,
+        }
+    }
+    // Some kernels omit the message. Allow the handshake to run after the
+    // settling interval; only a successful WMT write advances to STA.
+    let _ = skyward_sys::kmsg("no ConnV3 calibration result in 15s; requesting WLAN power-on");
+    Ok(())
+}
+
+fn connv3_precal_result(record: &str) -> Option<i32> {
+    let (_, result) = record.split_once("[connv3_core_pre_cal_work_handler] [pre_cal][ret=")?;
+    result.split_once(']')?.0.parse().ok()
+}
+
+/// On MediaTek ConnV3 platforms (`btmtk_uart_unify` + `uart_launcher`), wait
+/// until `uart_launcher` attaches the `N_MTK` line discipline (`btmtk_cif_probe`
+/// registers `btmtk_*_wakelock` right before `btmtk_connv3_sub_drv_init`) and
+/// finishes `HCIUARTINIT` so `connv3_pwr_on` succeeds on the first write.
+fn wait_btmtk_cif_ready() -> Result<()> {
+    let wakeup = Path::new("/sys/class/wakeup");
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        let registered = fs::read_dir(wakeup).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                fs::read_to_string(e.path().join("name"))
+                    .is_ok_and(|n| matches!(n.trim(), "bt_trx_wakelock" | "btmtk_woble_wakelock" | "btmtk_fwdump_wakelock"))
+            })
+        });
+        if registered {
+            thread::sleep(Duration::from_millis(150));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = skyward_sys::kmsg("btmtk wakeup source did not appear in 5s; proceeding");
+    Ok(())
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the

@@ -88,9 +88,20 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 | 机型 | 代号 | 测试的系统版本 |
 | --- | --- | --- |
+| iQOO 15 | `pd2505` | PD2505_A_17.1.11.4.W10.V000L1（OriginOS 7 / Android 17） |
+| OPPO Find N3 Flip | `pht110` | PHT110_17.0.0.100(CN01)（ColorOS 17 / Android 17） |
 | 小米 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM（Android 17） |
 | 小米 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM（Android 16） |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM（Android 17） |
+
+### 本仓库新增机型与平台适配
+
+- **`vendor_boot` v3/v4 与 LK 内存上限控制**：支持无独立 `recovery` 分区机型的 `VNDRBOOT` Header v3/v4（含 v4 `vendor_ramdisk_table`）解包、重打包、无签名 AVB 哈希页脚生成与 OTA 后自动重刷保留（`patch_skyward_into_vendor_boot`），以及 `pd2505` 的无核 Boot Header v4 `recovery`（`kernel_size = 0`，经 `boot` + `vendor_boot` + `pvmfw` 引导）。同时支持 Zstandard 无损压缩可变字体（`skyward/MiSansVF.ttf.zst`）与 `skyward/` 目录前置排布，使 `pht110` 的 `vendor_boot` + `init_boot` 总映射体积控制在联发科 LK 64 MiB `mb_ramdisk` 预留区内（`devices/pht110/check_lk_ramdisk.py`）。
+- **折叠双屏 KMS、高刷与息屏唤醒**：`KmsSurface` 自动识别折叠机展开内屏（`1080×2520`）与闭合外屏（`382×720`）当前激活的内置 DSI 连接器并关闭副屏 CRTC，按面板索引匹配 `panel*-backlight` / `lcd-backlight*` 背光与 `touchpanel*` 触控节点；支持联发科 `DISP_MODE_IDX` 无缝高刷切换、同步 CRTC 息屏与电源键唤醒（`blocking_power_modeset`、`crtc_off`），并在写回亮度后额外提交一帧画面以冲刷 `mediatek-drm` CMDQ `cmdq_pkt_wfe` 帧完成队列中的 MIPI DCS 背光指令；休眠线程支持 `suspend = false` 及 `KEY_POWER` 唤醒能力预检。
+- **跨平台 WLAN 驱动与服务拉起**：
+  - **iQOO 15 (`pd2505`)**：支持跨 `vendor_boot`、`vendor_dlkm`、`vendor` 与非扁平化 `system_dlkm/lib/modules` 解析 `.ko` 依赖，自动挂载 `modem` 固件分区，按原厂时序写入 Vivo `cnss2` `fix_project` 与校准开关拉起高通 Peach v2 Wi-Fi 7（`qca_cld3_peach_v2`），并放行 `ISupplicantVendor` 扩展服务注册。
+  - **OPPO Find N3 Flip (`pht110`)**：等待 `btmtk_uart_unify` + `uart_launcher`（`/dev/ttyS3`）行规程就绪与 `ConnV3` 异步预校准完成（`wait_connv3_precal`）后再发起 WMT 上电请求，配合 `wlan_assistant` 加载 NVRAM 与 `IOplusSupplicant` 服务注册；仓库 `devices/pht110/` 提供针对 Recovery `disable_dma32=on` 且移除 `wlan_page_pool` 环境的 MT6639 PCIe 32 位低位 DMA 驱动补丁、编译脚本、DWARF/BTF ABI 校验工具与重打包脚本。
+- **FBEv2 解密、安全服务与在线更新**：补齐高通 `qseecomd` / `smcinvoke` / `onekeymint` 与联发科 Trustonic `mcDriverDaemon`（挂载 `persist`、`nvdata`、`nvcfg`、`protect1`、`protect2`）服务链，同步主系统 `ro.hardware.gatekeeper` / `ro.hardware.kmsetkey` 硬件模块选择属性，清理 ramdisk 内各分区 `build.prop` 旧安全补丁属性；修复 Binder `FLAT_BINDER_OBJECT` 对齐与 EROFS/F2FS 挂载 SELinux 上下文回退，新增 `canoe` / `OP5607L1` 等板级代号校验及 Vivo 原厂 OTA 查询接口（`sysupgrade.vivo.com.cn/api2`）。
 
 ### 🚧 施工中
 
@@ -125,6 +136,13 @@ Skyward 需要已解锁的 bootloader。从 [Releases](https://github.com/kirkli
 ```sh
 unzip skyward-v0.5.1-nezha-OS4.0.4.0.XPACNXM.zip
 fastboot flash recovery skyward-v0.5.1-nezha-OS4.0.4.0.XPACNXM.img
+fastboot reboot recovery
+```
+
+对于没有独立 `recovery` 分区的机型（例如 `pht110`），刷入当前运行槽位的 `vendor_boot` 分区：
+
+```sh
+fastboot flash vendor_boot skyward-v0.5.1-pht110-17.0.0.100.img
 fastboot reboot recovery
 ```
 

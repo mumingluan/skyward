@@ -1,0 +1,9 @@
+on property:vendor.vivo.touch.vforce.ready=1
+    write /dev/kmsg "init.rc: vforce or vforce1 exists, starting service"
+    chown system /sys/vforce/cali_coef
+    chmod 0644 /sys/vforce/cali_coef
+    start capacity_key-aidl_hal
+
+service capacity_key-aidl_hal /vendor/bin/hw/vendor.vivo.hardware.capacity_key-service
+    user system
+    group system

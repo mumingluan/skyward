@@ -106,8 +106,12 @@ fn listeners() -> Service {
 /// partition's description folder.
 fn builds(codename: &str, partition: &str) -> Vec<String> {
     let folder = described(codename).join(partition).join("etc/vintf");
-    let mut builds: Vec<String> = std::fs::read_dir(&folder)
-        .unwrap_or_else(|e| panic!("list {}: {e}", folder.display()))
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("list {}: {e}", folder.display()),
+    };
+    let mut builds: Vec<String> = entries
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter_map(|name| Some(name.strip_prefix("manifest_")?.strip_suffix(".xml")?.to_string()))
         .collect();
@@ -142,7 +146,8 @@ fn every_phone_names_one_program_for_each_service() {
         let hardware = builds(codename, "odm").into_iter().find(|build| build == codename).unwrap_or_default();
         let mut found: Vec<(String, Vec<Step>)> = Vec::new();
         for build in &vendor {
-            let properties = [("ro.boot.hardware", "qcom"), ("ro.boot.product.vendor.sku", build.as_str()), ("ro.boot.product.hardware.sku", hardware.as_str())];
+            let boot_hw = if codename == "pht110" { "mt6985" } else { "qcom" };
+            let properties = [("ro.boot.hardware", boot_hw), ("ro.boot.product.vendor.sku", build.as_str()), ("ro.boot.product.hardware.sku", hardware.as_str())];
             let read = phone(codename, &properties);
             let steps = secure::steps(&read).unwrap_or_else(|e| panic!("{codename}, as the build {build:?} of its hardware: {e:#}"));
             let told_of = read.told_of();
@@ -442,6 +447,11 @@ fn every_phone_s_init_names_the_build_its_vendor_partition_describes_after_its_c
         Does::Set { name: "ro.boot.product.vendor.sku".into(), value: "${ro.vendor.qti.soc_name}".into() },
     ];
     for codename in &codenames {
+        if codename == "pht110" {
+            assert!(described(codename).join("vendor/etc/vintf/manifest.xml").exists());
+            assert_eq!(naming::steps(&phone(codename, &[("ro.boot.hardware", "mt6985")])).unwrap(), []);
+            continue;
+        }
         let hardware = [("ro.boot.hardware", "qcom"), ("ro.boot.product.hardware.sku", codename.as_str())];
         assert_eq!(naming::steps(&phone(codename, &hardware)).unwrap(), named_as_init_names_it, "{codename}");
         let chips = builds(codename, "vendor");
@@ -452,4 +462,27 @@ fn every_phone_s_init_names_the_build_its_vendor_partition_describes_after_its_c
             assert_eq!(naming::steps(&phone(codename, &named)).unwrap(), [], "{codename}, named {chip}");
         }
     }
+}
+
+#[test]
+fn pd2505_and_pht110_programs_are_found_from_their_partitions() {
+    let pd2505 = secure::steps(&phone("pd2505", &[("ro.boot.hardware", "qcom"), ("ro.boot.product.vendor.sku", "canoe")])).unwrap();
+    let pd_names = names(&pd2505);
+    assert!(pd_names.contains(&"qseecomd"), "pd2505 starts qseecomd: {pd_names:?}");
+    assert!(pd_names.contains(&"hlosminkdaemon"), "pd2505 starts hlosminkdaemon: {pd_names:?}");
+    assert!(pd_names.iter().any(|n| n.contains("keymint")), "pd2505 starts keymint: {pd_names:?}");
+    assert!(pd_names.iter().any(|n| n.contains("gatekeeper")), "pd2505 starts gatekeeper: {pd_names:?}");
+    assert!(pd_names.iter().any(|n| n.contains("boot")), "pd2505 starts boot control: {pd_names:?}");
+
+    let pht110 = secure::steps(&phone("pht110", &[("ro.boot.hardware", "mt6985")])).unwrap();
+    assert_eq!(
+        names(&pht110),
+        [
+            "mcDriverDaemon",
+            "android.hardware.security.keymint@2.0-service.trustonic",
+            "hwservicemanager",
+            "android.hardware.gatekeeper@1.0-service",
+            "android.hardware.boot@1.2-service",
+        ]
+    );
 }

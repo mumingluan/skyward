@@ -45,6 +45,22 @@ pub fn split_options(options: &[String]) -> (u64, String) {
     (flags, own.join(","))
 }
 
+/// Strip SELinux mount-wide context options (`context=`, `fscontext=`,
+/// `defcontext=`, `rootcontext=`) when present, for retrying `mount(2)` on
+/// recoveries whose monolithic `sepolicy` omits vendor file types such as
+/// `firmware_file`.
+pub fn without_selinux_context(options: &[String]) -> Option<Vec<String>> {
+    let is_context = |w: &str| {
+        ["context=", "fscontext=", "defcontext=", "rootcontext="]
+            .iter()
+            .any(|prefix| w.starts_with(prefix))
+    };
+    if !options.iter().any(|w| is_context(w)) {
+        return None;
+    }
+    Some(options.iter().filter(|w| !is_context(w)).cloned().collect())
+}
+
 /// What the kernel's table of mounts shows among a mount's options without
 /// its having been asked for: the access times it keeps unless told
 /// otherwise, and that the filesystem keeps labels.
@@ -184,16 +200,32 @@ mod sys {
 
     /// Mount `device` at `target` as `filesystem` with `options` as a
     /// phone's own table gives them: writable, unless they say otherwise.
+    /// If the kernel rejects a mount-wide SELinux `context=` option with
+    /// `EINVAL` because the recovery's monolithic `sepolicy` omits that file
+    /// type, retry once without the SELinux context option.
     pub fn mount(device: &Path, target: &Path, filesystem: &str, options: &[String]) -> Result<()> {
-        let (flags, own) = super::split_options(options);
         let (src, dst) = (cstr(device)?, cstr(target)?);
         let ty = CString::new(filesystem).with_context(|| format!("{filesystem} holds a NUL"))?;
-        let data = CString::new(own.as_str()).with_context(|| format!("{own} holds a NUL"))?;
-        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), flags as libc::c_ulong, data.as_ptr().cast()) } != 0 {
-            return Err(os_error())
-                .with_context(|| format!("mount {} on {} as {filesystem} with {}", device.display(), target.display(), options.join(",")));
+        let try_mount = |opts: &[String]| -> Result<(), std::io::Error> {
+            let (flags, own) = super::split_options(opts);
+            let data = CString::new(own.as_str()).map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
+            if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), flags as libc::c_ulong, data.as_ptr().cast()) } != 0 {
+                return Err(os_error());
+            }
+            Ok(())
+        };
+        match try_mount(options) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                if let Some(stripped) = super::without_selinux_context(options) {
+                    return try_mount(&stripped).with_context(|| {
+                        format!("mount {} on {} as {filesystem} with {}", device.display(), target.display(), stripped.join(","))
+                    });
+                }
+                Err(e).with_context(|| format!("mount {} on {} as {filesystem} with {}", device.display(), target.display(), options.join(",")))
+            }
+            Err(e) => Err(e).with_context(|| format!("mount {} on {} as {filesystem} with {}", device.display(), target.display(), options.join(","))),
         }
-        Ok(())
     }
 
     /// Show the folder `from` at `to` as well: one tree, reached from both.
@@ -753,5 +785,19 @@ mod tests {
         assert!(room.total >= room.free && room.free >= room.available, "{room:?}");
         assert_eq!(space(Path::new("/no/such/folder")).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(space(Path::new("/tmp/a\0b")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn selinux_context_options_strip_cleanly_while_keeping_fs_options() {
+        let opts: Vec<String> = "ro,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0"
+            .split(',')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            without_selinux_context(&opts).unwrap(),
+            ["ro", "uid=1000", "gid=1000", "dmask=227", "fmask=337"]
+        );
+        let plain: Vec<String> = vec!["ro".into(), "uid=1000".into()];
+        assert_eq!(without_selinux_context(&plain), None);
     }
 }

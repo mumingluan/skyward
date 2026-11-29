@@ -2534,6 +2534,7 @@ dependencies = [
  "cpio",
  "libc",
  "lz4_flex 0.14.0",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -2801,6 +2802,7 @@ dependencies = [
  "unicode-script",
  "unicode-width",
  "vt100",
+ "zstd",
 ]
 
 [[package]]

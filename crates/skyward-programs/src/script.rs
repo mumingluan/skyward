@@ -92,6 +92,18 @@ enum Section {
 /// not bear on how a recovery starts the program are passed over, as are
 /// sections of kinds other than the three read here.
 pub fn read(text: &str) -> Result<Script> {
+    parse(text, false)
+}
+
+/// Read a script as Android's `init` parser does when scanning vendor/odm
+/// scripts: lines outside any `service` or `on` section (such as stray C
+/// comment banners in OEM `.rc` files) are skipped instead of aborting the
+/// file.
+pub fn read_as_init(text: &str) -> Result<Script> {
+    parse(text, true)
+}
+
+fn parse(text: &str, skip_outside_section: bool) -> Result<Script> {
     let mut script = Script::default();
     let mut section = Section::None;
     for (number, words) in lines(text)? {
@@ -117,6 +129,7 @@ pub fn read(text: &str) -> Result<Script> {
                     option(program, &words).with_context(|| format!("line {number}, of the service {}", program.name))?;
                 }
                 Section::Action => script.actions.last_mut().expect("an on section has begun").commands.push(words),
+                Section::None if skip_outside_section => {}
                 Section::None => bail!("line {number}: {first} begins no section, and no section has begun"),
             },
         }

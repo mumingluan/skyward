@@ -53,7 +53,10 @@ impl fs_core::BlockRead for Partition {
 /// `partitions` is written as an empty file where the partition has it:
 /// that it is there is all the recovery asks of it before it starts it.
 pub fn take(package: &str, partitions: &[String], out: &Path) -> Result<()> {
-    let payload = Payload::open_url(package).with_context(|| format!("open {package}"))?;
+    let payload = match package.starts_with("http://") || package.starts_with("https://") {
+        true => Payload::open_url(package).with_context(|| format!("open {package}"))?,
+        false => Payload::open(Path::new(package)).with_context(|| format!("open {package}"))?,
+    };
     let mut read = Vec::new();
     for name in partitions {
         let to = out.join(name);
@@ -143,7 +146,7 @@ impl Named {
                 self.in_scripts(&path)?;
             } else if path.extension().is_some_and(|e| e == "rc") {
                 let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-                let script = skyward_programs::script::read(&text).with_context(|| format!("read {}", path.display()))?;
+                let script = skyward_programs::script::read_as_init(&text).with_context(|| format!("read {}", path.display()))?;
                 for command in script.actions.iter().flat_map(|a| &a.commands) {
                     if let [mount, _, from, _, options @ ..] = &command[..]
                         && mount == "mount"
@@ -191,6 +194,14 @@ fn copy(filesystem: &Filesystem, inode: &Inode, to: &Path) -> Result<usize> {
                 written += copy(filesystem, &child, &to.join(name)).with_context(|| format!("in {name}"))?;
             }
             Ok(written)
+        }
+        FileType::Symlink => {
+            let target = filesystem.read_symlink_target(inode).context("read symlink")?;
+            let parent = to.parent().context("what is taken out goes into a folder")?;
+            fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
+            use std::os::unix::ffi::OsStrExt;
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&target), to).with_context(|| format!("link {}", to.display()))?;
+            Ok(1)
         }
         other => bail!("{} is a {other:?}, neither a file nor a folder", to.display()),
     }

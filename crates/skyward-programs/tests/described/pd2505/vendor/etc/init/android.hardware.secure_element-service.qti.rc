@@ -1,0 +1,14 @@
+on property:vendor.vivo.nfc.boot=1 && property:vendor.vivo.nfc.chip.type=SN220
+    enable vendor.secure_element
+on property:vendor.vivo.nfc.boot=1 && property:vendor.vivo.nfc.chip.type=SN110
+    enable vendor.secure_element
+on property:vendor.vivo.nfc.boot=1 && property:vendor.vivo.nfc.chip.type=ST54J
+    enable vendor.secure_element
+on property:vendor.vivo.nfc.boot=1 && property:vendor.vivo.nfc.chip.type=ST54L
+    enable vendor.secure_element
+
+service vendor.secure_element /vendor/bin/hw/android.hardware.secure_element-service.qti
+    class early_hal
+    disabled
+    user system
+    group nfc system

@@ -156,10 +156,11 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         Some(other) => bail!("androidboot.vbmeta.device_state {other:?}"),
     };
     let system = SystemProps::current()?;
+    let market = cfg.device.market_name_prop.as_deref().and_then(|p| system.get(p)).filter(|v| !v.is_empty());
     Ok(DeviceInfo {
         // The system names the exact edition; the configured model covers a
         // system whose partitions are not mounted.
-        model: system.get("ro.product.marketname").unwrap_or_else(|| cfg.device.model.clone()),
+        model: system.get("ro.product.marketname").filter(|v| !v.is_empty()).or(market).unwrap_or_else(|| cfg.device.model.clone()),
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
         cpu: cpu(Path::new(CPU))?,
@@ -286,7 +287,7 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
         let files: &[&str] = match base(m).as_str() {
             "system" => &["system/build.prop"],
             "vendor" => &["default.prop", "build.prop"],
-            _ => &["etc/build.prop"],
+            _ => &["build.prop", "etc/build.prop"],
         };
         for f in files {
             let path = m.mount_point.join(f);
@@ -421,7 +422,20 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
     for dir in dirs {
         match read_opt(dir.join("type"))?.as_deref() {
             Some("Battery") => {
-                first.get_or_insert(dir);
+                if first.is_none() && parse_opt::<u8>(dir.join("capacity"), "capacity").ok().flatten().is_some() {
+                    first = Some(dir);
+                }
+            }
+            Some("Unknown") => {
+                // Fuel gauges such as MediaTek's `mtk-gauge` report type
+                // `Unknown` with `online = 1` permanently; only external port
+                // supplies (`usb`, `ac`, `mains`, `main`, `pc_port`, `wireless`)
+                // count toward `plugged`.
+                if dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    matches!(n, "usb" | "ac" | "mains" | "main" | "pc_port" | "wireless")
+                }) {
+                    plugged |= online(&dir)?;
+                }
             }
             Some(_) => plugged |= online(&dir)?,
             None => {}
@@ -436,18 +450,29 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         "Unknown" => Charge::Unknown,
         other => bail!("{}: status {other:?}", dir.display()),
     };
+    plugged |= matches!(charge, Charge::Charging);
+    let voltage = parse_opt::<u64>(dir.join("voltage_now"), "voltage_now")?.map(|v| {
+        // OPlus/MediaTek gauges report millivolts (e.g. 4354) instead of µV.
+        if v > 0 && v < 100_000 { v * 1000 } else { v }
+    });
+    let oplus_chg = root.with_file_name("oplus_chg");
+    let quick = parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?
+        .is_some_and(|k| (1..=4).contains(&k))
+        || parse_opt::<u32>(oplus_chg.join("battery/voocchg_ing"), "voocchg_ing")?.is_some_and(|v| v > 0)
+        || parse_opt::<u32>(oplus_chg.join("battery/fast_charge"), "fast_charge")?.is_some_and(|v| v > 0)
+        || parse_opt::<u32>(oplus_chg.join("usb/fast_chg_type"), "fast_chg_type")?.is_some_and(|v| v > 0);
     Ok(Some(Battery {
         level: parse(&read(dir.join("capacity"))?, "capacity")?,
         charge,
         temp: parse_opt(dir.join("temp"), "temp")?,
         health: read_opt(dir.join("health"))?,
-        cycles: parse_opt(dir.join("cycle_count"), "cycle_count")?,
-        design: parse_opt(dir.join("charge_full_design"), "charge_full_design")?,
-        full: parse_opt(dir.join("charge_full"), "charge_full")?,
-        voltage: parse_opt(dir.join("voltage_now"), "voltage_now")?,
-        // How quickly the charger charges: 0 normally, then fast, flash,
-        // turbo and super, which the stock SystemUI all counts quick.
-        quick: parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?.is_some_and(|k| (1..=4).contains(&k)),
+        cycles: parse_opt::<i32>(dir.join("cycle_count"), "cycle_count")?.and_then(|c| u32::try_from(c).ok()),
+        design: parse_opt::<i64>(dir.join("charge_full_design"), "charge_full_design")?.and_then(|v| u64::try_from(v).ok()),
+        full: parse_opt::<i64>(dir.join("charge_full"), "charge_full")?.and_then(|v| u64::try_from(v).ok()),
+        voltage,
+        // How quickly the charger charges: Qualcomm quick_charge_type 1..=4 or
+        // OPLUS SUPERVOOC / PD fast charge nodes under oplus_chg.
+        quick,
         plugged,
     }))
 }
@@ -577,5 +602,74 @@ mod tests {
         assert!(!said_online(Err(Error::from(ErrorKind::WouldBlock))).unwrap(), "Qualcomm's USB-C connector early in a boot");
         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
+    }
+
+    #[test]
+    fn dummy_negative_capacity_supplies_are_skipped_and_millivolt_gauges_are_scaled() {
+        let class = tempfile::tempdir().unwrap();
+        let supplies = class.path().join("power_supply");
+        let dummy = supplies.join("aa-mtk-battery");
+        fs::create_dir_all(&dummy).unwrap();
+        for (k, v) in [("type", "Battery"), ("status", "Unknown"), ("capacity", "-1")] {
+            fs::write(dummy.join(k), format!("{v}\n")).unwrap();
+        }
+        let real = supplies.join("battery");
+        fs::create_dir_all(&real).unwrap();
+        for (k, v) in [("type", "Battery"), ("status", "Discharging"), ("capacity", "82"), ("voltage_now", "4354")] {
+            fs::write(real.join(k), format!("{v}\n")).unwrap();
+        }
+        let b = battery(&supplies).unwrap().expect("real battery");
+        assert_eq!(b.level, 82);
+        assert_eq!(b.voltage, Some(4_354_000));
+    }
+
+    #[test]
+    fn mtk_gauge_stays_ignored_while_oplus_charging_and_supervooc_report_accurately() {
+        let class = tempfile::tempdir().unwrap();
+        let supplies = class.path().join("power_supply");
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let dir = supplies.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for (file, value) in files {
+                fs::write(dir.join(file), format!("{value}\n")).unwrap();
+            }
+        };
+        supply("battery", &[("type", "Battery"), ("status", "Discharging"), ("capacity", "74"), ("voltage_now", "4037")]);
+        supply("mtk-battery", &[("type", "Battery"), ("status", "Unknown"), ("capacity", "-1")]);
+        supply("mtk-gauge", &[("type", "Unknown"), ("online", "1")]);
+        supply("primary_chg", &[("type", "USB"), ("online", "0")]);
+        supply("usb", &[("type", "Unknown"), ("online", "0")]);
+
+        let unplugged = battery(&supplies).unwrap().expect("battery");
+        assert!(!unplugged.plugged, "mtk-gauge online=1 must not mark the phone plugged in");
+        assert!(!unplugged.quick);
+
+        supply("usb", &[("online", "1")]);
+        supply("battery", &[("status", "Charging")]);
+        let plugged = battery(&supplies).unwrap().expect("battery");
+        assert!(plugged.plugged, "usb port online marks the phone plugged in");
+        assert!(!plugged.quick);
+
+        let oplus_bat = class.path().join("oplus_chg/battery");
+        fs::create_dir_all(&oplus_bat).unwrap();
+        fs::write(oplus_bat.join("voocchg_ing"), "1\n").unwrap();
+        let supervooc = battery(&supplies).unwrap().expect("battery");
+        assert!(supervooc.plugged);
+        assert!(supervooc.quick, "OPLUS SUPERVOOC fast charging is quick");
+    }
+
+    #[test]
+    fn negative_cycle_count_or_capacity_sentinel_becomes_none_instead_of_error() {
+        let class = tempfile::tempdir().unwrap();
+        let supplies = class.path().join("power_supply");
+        let bat = supplies.join("battery");
+        fs::create_dir_all(&bat).unwrap();
+        for (k, v) in [("type", "Battery"), ("status", "Discharging"), ("capacity", "90"), ("cycle_count", "-61"), ("charge_full", "-61")] {
+            fs::write(bat.join(k), format!("{v}\n")).unwrap();
+        }
+        let b = battery(&supplies).unwrap().expect("battery");
+        assert_eq!(b.level, 90);
+        assert_eq!(b.cycles, None);
+        assert_eq!(b.full, None);
     }
 }

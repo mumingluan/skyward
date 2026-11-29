@@ -2,8 +2,15 @@ use anyhow::{bail, Context, Result};
 
 /// The mark libbinder writes into every call header. Both ends have to agree
 /// on it: it tells apart the copies of libbinder a phone carries, and the one
-/// the recovery's own programs are built from is the recovery copy.
-const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+/// a dedicated recovery ramdisk builds its programs from is `"RECO"`, while a
+/// unified `vendor_boot` ramdisk uses the system's `"SYST"` (or `"VNDR"`).
+pub const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+pub const HEADER_SYSTEM: i32 = i32::from_be_bytes(*b"SYST");
+pub const HEADER_VENDOR: i32 = i32::from_be_bytes(*b"VNDR");
+
+/// The first eight bytes of every [`Parcel::call`]: `STRICT_MODE_PENALTY_GATHER`
+/// (`i32::MIN`) followed by `UNSET_WORK_SOURCE` (`-1`), little-endian.
+pub const CALL_PREFIX: [u8; 8] = [0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0xff];
 
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.

@@ -588,7 +588,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     if found.as_deref().is_ok_and(keys::serves_elements) {
         registering.push(skyward_omapi::SERVICE.to_string());
     }
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
+    registering.extend(cfg.wlan.iter().flat_map(|w| std::iter::once(&w.service).chain(&w.registers)).cloned());
     // A program may register more than the recovery waits for, as the
     // WLAN's supplicant registers its maker's own service beside
     // Android's, and ends where the directory turns one of them away. So
@@ -712,6 +712,10 @@ fn mount_firmware(partition: &str) -> Result<()> {
         return Ok(());
     }
     let at = skyward_block::fstab::mount(partition)?;
+    if std::fs::canonicalize(shown).ok().as_deref() == Some(at.as_path()) {
+        skyward_sys::kmsg(&format!("{partition} is mounted on {}, already linked at {}", at.display(), shown.display()))?;
+        return Ok(());
+    }
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
@@ -726,9 +730,15 @@ fn mount_firmware(partition: &str) -> Result<()> {
 #[cfg(target_os = "android")]
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
-/// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
-/// run of the recovery service may have set it already, and init sets such
-/// a property only once.
+/// Optional properties on the installed vendor partition that select which
+/// hardware module (`gatekeeper.trustonic.so` vs `gatekeeper.default.so`, etc.)
+/// legacy `libhardware` HAL services load inside recovery.
+#[cfg(target_os = "android")]
+const HARDWARE_SELECTORS: [&str; 2] = ["ro.hardware.gatekeeper", "ro.hardware.kmsetkey"];
+
+/// Set each of [`BUILD_VERSION`] (and any [`HARDWARE_SELECTORS`] present) to
+/// the installed system's value. An earlier run of the recovery service may
+/// have set it already, and init sets such a property only once.
 #[cfg(target_os = "android")]
 fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
     for name in BUILD_VERSION {
@@ -737,6 +747,14 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
             skyward_sys::set_prop(name, value)?;
         }
         skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?;
+    }
+    for name in HARDWARE_SELECTORS {
+        if let Some(value) = props.get(name) {
+            if skyward_sys::prop(name).as_ref() != Some(value) {
+                skyward_sys::set_prop(name, value)?;
+            }
+            skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?;
+        }
     }
     Ok(())
 }

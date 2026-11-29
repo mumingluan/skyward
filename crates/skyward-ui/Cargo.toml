@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 ab_glyph = "0.2.32"
+zstd = { version = "0.14.3", default-features = false }
 # The stock status bar's outlines are filled as glyphs are.
 ab_glyph_rasterizer = "0.1.10"
 # The plain letter under one that carries a mark, which is how the

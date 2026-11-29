@@ -1,0 +1,25 @@
+service vendor.qti.hardware.memtrack /vendor/bin/hw/vendor.qti.hardware.memtrack-service
+    class hal
+    user nobody
+    group system
+
+on boot
+    # Touch screen infrared sensor
+    chown system system /sys/class/sensors/
+    chown system system /sys/class/sensors/algo-prox/enable
+    chown system system /sys/class/sensors/algo-prox/name
+    chown system system /sys/class/sensors/algo-prox/poll_delay
+    chown system system /sys/class/sensors/algo-prox/flags
+    chmod 0774 /sys/class/sensors/
+    chmod 0644 /sys/class/sensors/algo-prox/enable
+    chmod 0644 /sys/class/sensors/algo-prox/name
+    chmod 0644 /sys/class/sensors/algo-prox/poll_delay
+    chmod 0644 /sys/class/sensors/algo-prox/flags
+    chown system system /sys/devices/virtual/sensors/algo-prox/enable
+    chown system system /sys/devices/virtual/sensors/algo-prox/name
+    chown system system /sys/devices/virtual/sensors/algo-prox/poll_delay
+    chown system system /sys/devices/virtual/sensors/algo-prox/flags
+    chmod 0644 /sys/devices/virtual/sensors/algo-prox/enable
+    chmod 0644 /sys/devices/virtual/sensors/algo-prox/name
+    chmod 0644 /sys/devices/virtual/sensors/algo-prox/poll_delay
+    chmod 0644 /sys/devices/virtual/sensors/algo-prox/flags

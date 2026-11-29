@@ -131,8 +131,16 @@ fn said(e: &anyhow::Error) -> String {
 fn disable(package_size: u64, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
     let read = (|| -> Result<Wipe> {
         let bytes = bcb::wipe_package(&bcb::misc(), package_size)?;
+        let mut aliases = Vec::new();
+        if let Some(p) = prop("ro.build.product") {
+            aliases.push(p);
+        }
+        if let Ok(cfg) = skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG)) {
+            aliases.extend(cfg.device.ota_devices);
+        }
         let phone = Phone {
             device: prop("ro.product.device").context("ro.product.device is unset")?,
+            aliases,
             serial: prop("ro.serialno").unwrap_or_default(),
             installed: None,
         };

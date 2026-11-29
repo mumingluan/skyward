@@ -1,7 +1,7 @@
 //! A newer build of Skyward, as its release zips it: the image in the zip,
-//! checked to be Skyward for this phone, and the recovery partitions it
-//! goes into, those of the slot that starts next and of any other slot
-//! that holds Skyward.
+//! checked to be Skyward for this phone, and the recovery (or `vendor_boot`)
+//! partitions it goes into, those of the slot that starts next and of any
+//! other slot that holds Skyward.
 
 use crate::image;
 use anyhow::{ensure, Context, Result};
@@ -9,8 +9,6 @@ use skyward_vab::Slot;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-
-const PARTITION: &str = "recovery";
 
 /// The image the zip at `path` holds, its only entry, read whole.
 pub fn unzip(path: &Path) -> Result<Vec<u8>> {
@@ -37,9 +35,10 @@ pub fn check(image: &[u8], codename: &str) -> Result<()> {
 /// build goes into, slot A first: `next`, the slot that starts next, and
 /// any other whose partition holds Skyward now, any build of it.
 pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
+    let partition = image::recovery_partition(dir);
     let mut slots = Vec::new();
     for slot in [Slot::A, Slot::B] {
-        let path = image::device(dir, PARTITION, slot);
+        let path = image::device(dir, partition, slot);
         let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
         image::drop_cache(&file).with_context(|| format!("drop the cached pages of {}", path.display()))?;
         if slot == next || image::is_skyward(&mut file).with_context(|| format!("look into {}", path.display()))? {
@@ -52,8 +51,33 @@ pub fn slots(dir: &Path, next: Slot) -> Result<Vec<Slot>> {
 /// Write `image` into the recovery partitions of `slots`, among the links
 /// in `dir`, and read each back; `progress` hears the bytes so far, of all.
 pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
-    let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, PARTITION, slot)).collect();
-    image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress)
+    let partition = image::recovery_partition(dir);
+    if partition == "recovery" {
+        let devices: Vec<PathBuf> = slots.iter().map(|&slot| image::device(dir, partition, slot)).collect();
+        return image::flash(&mut Cursor::new(image), image.len() as u64, &devices, progress);
+    }
+    let mut patched_per_slot = Vec::with_capacity(slots.len());
+    let mut grand_total = 0u64;
+    for &slot in slots {
+        let path = image::device(dir, partition, slot);
+        let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        image::drop_cache(&file).with_context(|| format!("drop the cached pages of {}", path.display()))?;
+        let mut target_bytes = Vec::new();
+        file.read_to_end(&mut target_bytes).with_context(|| format!("read {}", path.display()))?;
+        let patched = image::overlay_skyward_vendor_boot(image, &target_bytes)?;
+        grand_total += patched.len() as u64 * 2;
+        patched_per_slot.push((path, patched));
+    }
+    let mut completed = 0u64;
+    for (path, patched) in patched_per_slot {
+        let len = patched.len() as u64;
+        let base = completed;
+        image::flash(&mut Cursor::new(&patched), len, &[path], &mut |done, _| {
+            progress(base + done, grand_total);
+        })?;
+        completed += len * 2;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ pub mod ramdisk {
     pub const CONFIG: &str = "skyward/device.toml";
     /// The UI typeface.
     pub const FONT: &str = "skyward/MiSansVF.ttf";
+    pub const FONT_ZSTD: &str = "skyward/MiSansVF.ttf.zst";
     /// The terminal's monospaced typeface.
     pub const MONO: &str = "skyward/KirkMono-Regular.ttf";
     /// The monospaced typeface's licence, which travels with every copy of
@@ -97,6 +98,9 @@ pub struct Stock {
     pub package: String,
     /// The recovery partition's SHA-256, in lowercase hex.
     pub recovery: String,
+    /// Partition name inside the OTA payload (`recovery` or `vendor_boot`).
+    #[serde(default = "default_stock_partition")]
+    pub partition: String,
 }
 
 /// What brings the phone's WLAN up inside a recovery, which loads none of
@@ -104,12 +108,35 @@ pub struct Stock {
 /// wpa_supplicant, which joins networks.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Wlan {
+    /// System properties set before starting [`Self::pre_services`] and
+    /// [`Self::services`], such as `vendor.mtk.nvram.ready = "1"`.
+    #[serde(default)]
+    pub properties: Vec<Property>,
+    /// Kernel modules loaded before [`Self::pre_services`], such as a bus or
+    /// platform connectivity layer (`conninfra`, `cnss2`).
+    #[serde(default)]
+    pub pre_modules: Vec<String>,
+    /// Programs run or started after [`Self::pre_modules`] and before
+    /// [`Self::modules`], such as `conninfra_loader` or QMI daemons.
+    #[serde(default)]
+    pub pre_services: Vec<Service>,
+    /// Wait for ConnV3's initial BT/WLAN calibration before starting the
+    /// driver's timed power-on request.
+    #[serde(default)]
+    pub wait_connv3_precal: bool,
     /// The driver's kernel modules; what they depend on loads first.
     pub modules: Vec<String>,
+    /// Programs run or started once [`Self::modules`] are loaded and before
+    /// [`Self::writes`], such as `wlan_assistant`.
+    #[serde(default)]
+    pub services: Vec<Service>,
     /// What is written once they are in, each value to its file, such as
     /// what tells a platform driver it may start the chip.
     #[serde(default)]
     pub writes: Vec<Write>,
+    /// What is written when turning WLAN off, such as `"0"` to `/dev/wmtWifi`.
+    #[serde(default)]
+    pub off_writes: Vec<Write>,
     /// Files the driver asks the kernel's firmware loader for that are not
     /// where the loader looks in a recovery.
     #[serde(default)]
@@ -126,6 +153,10 @@ pub struct Wlan {
     /// which the directory takes only from a program the running system
     /// describes.
     pub service: String,
+    /// Vendor extension services the supplicant registers alongside
+    /// [`Self::service`], such as `IOplusSupplicant/default`.
+    #[serde(default)]
+    pub registers: Vec<String>,
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
@@ -176,6 +207,18 @@ pub struct Firmware {
 pub struct Update {
     /// Where the questions are sent.
     pub server: String,
+    /// Vivo factory recovery query parameters, on Vivo / iQOO phones.
+    #[serde(default)]
+    pub vivo: Option<VivoUpdate>,
+}
+
+/// Parameters for Vivo's factory recovery full-OTA query endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VivoUpdate {
+    pub model: String,
+    pub hardware: String,
+    pub oem_projects: String,
+    pub vgc_cu: String,
 }
 
 /// What a backup takes in and leaves out beyond what every Android phone
@@ -284,9 +327,22 @@ pub struct Device {
     /// System property that carries the vendor OS version.
     #[serde(default = "default_os_version_prop")]
     pub os_version_prop: String,
+    /// Optional system property that carries the marketing model name when
+    /// `ro.product.marketname` is unset (e.g. `ro.vendor.oplus.market.name`).
+    #[serde(default)]
+    pub market_name_prop: Option<String>,
+    /// Additional board or product identifiers accepted in OTA `pre-device`
+    /// checks (such as `canoe` or `OP5607L1`).
+    #[serde(default)]
+    pub ota_devices: Vec<String>,
+    /// Whether the recovery may suspend the kernel (`s2idle`) while the
+    /// display is off; disabled on platforms whose recovery leaves power-key
+    /// or SPM wakeup firmware uninitialized.
+    #[serde(default = "default_true")]
+    pub suspend: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Display {
     #[serde(default)]
     pub width: u32,
@@ -301,6 +357,29 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+    /// Whether turning the screen off also powers down the DRM CRTC; disabled
+    /// on panels whose recovery driver blanks via zero brightness + black
+    /// frame without tearing down the DSI pipeline.
+    #[serde(default = "default_true")]
+    pub crtc_off: bool,
+    /// Wait for the DRM modeset ioctl when switching panel power on drivers
+    /// that stop producing flip events as the panel powers down.
+    #[serde(default)]
+    pub blocking_power_modeset: bool,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            density: 0,
+            diagonal: None,
+            corner_radius: 0,
+            crtc_off: true,
+            blocking_power_modeset: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -481,6 +560,10 @@ fn default_os_version_prop() -> String {
     "ro.build.display.id".into()
 }
 
+fn default_stock_partition() -> String {
+    "recovery".into()
+}
+
 fn default_module_sources() -> Vec<String> {
     vec!["vendor_boot".into(), "vendor_dlkm".into(), "vendor".into()]
 }
@@ -529,7 +612,11 @@ impl DeviceConfig {
         for name in &cfg.partitions.mounted {
             ensure!(!name.is_empty() && !name.contains('/'), "[partitions] mounted: {name} is not a partition's name");
         }
-        for s in cfg.services.iter().filter(|s| s.oneshot) {
+        for name in &cfg.device.ota_devices {
+            ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[device] ota_devices: {name:?} is not a device name");
+        }
+        let wlan_services = cfg.wlan.iter().flat_map(|w| w.pre_services.iter().chain(&w.services));
+        for s in cfg.services.iter().chain(wlan_services.clone()).filter(|s| s.oneshot) {
             let waits = s.ready_property.is_some() || s.ready_service.is_some() || s.ready_hardware_service.is_some();
             ensure!(
                 !waits && s.registers.is_empty(),
@@ -537,7 +624,7 @@ impl DeviceConfig {
                 s.path
             );
         }
-        for s in &cfg.services {
+        for s in cfg.services.iter().chain(wlan_services) {
             ensure!(s.user.is_none() || !s.groups.is_empty(), "[[service]] {}: a program given a user is given its group too", s.path);
             for name in s.user.iter().chain(&s.groups) {
                 ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[service]] {}: {name:?} is not an account's name", s.path);
@@ -592,9 +679,21 @@ impl DeviceConfig {
                 "[stock] recovery: {} is not a SHA-256 in lowercase hex",
                 stock.recovery
             );
+            ensure!(
+                matches!(stock.partition.as_str(), "recovery" | "vendor_boot"),
+                "[stock] partition: {} is neither recovery nor vendor_boot",
+                stock.partition
+            );
         }
         if let Some(wlan) = &cfg.wlan {
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
+            for p in &wlan.properties {
+                ensure!(
+                    !p.property.is_empty() && !p.property.contains(char::is_whitespace),
+                    "[wlan] properties: {:?} is not a property's name",
+                    p.property
+                );
+            }
             for file in &wlan.firmware {
                 let name = Path::new(&file.name);
                 let plain = name.components().all(|c| matches!(c, std::path::Component::Normal(_)));
@@ -987,5 +1086,39 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn parses_pd2505_and_pht110() {
+        let pd2505 = DeviceConfig::parse(include_str!("../../../devices/pd2505.toml")).unwrap();
+        assert_eq!(pd2505.device.codename, "pd2505");
+        assert_eq!(pd2505.device.ota_devices, ["PD2505", "canoe"]);
+        assert!(pd2505.display.crtc_off);
+        assert!(pd2505.update.as_ref().and_then(|u| u.vivo.as_ref()).is_some());
+        assert!(pd2505.owners.is_empty());
+        let pd_wlan = pd2505.wlan.as_ref().unwrap();
+        assert!(pd_wlan.pre_services.is_empty());
+        assert_eq!(pd_wlan.modules, ["rfkill", "qca_cld3_peach_v2"]);
+
+        let pht110 = DeviceConfig::parse(include_str!("../../../devices/pht110.toml")).unwrap();
+        assert_eq!(pht110.device.codename, "pht110");
+        assert_eq!(pht110.device.ota_devices, ["OP5607L1", "PHT110"]);
+        assert_eq!(pht110.device.market_name_prop.as_deref(), Some("ro.vendor.oplus.market.name"));
+        assert!(pht110.display.crtc_off);
+        assert!(pht110.display.blocking_power_modeset);
+        assert!(pht110.wlan.as_ref().unwrap().wait_connv3_precal);
+        assert!(!pd2505.display.blocking_power_modeset);
+        let wlan = pht110.wlan.as_ref().unwrap();
+        assert_eq!(wlan.pre_modules, ["connfem", "conninfra"]);
+        assert_eq!(wlan.modules, ["btmtk_uart_unify", "wmt_chrdev_wifi_connac3", "wlan_drv_gen4m_6985_6639"]);
+        assert_eq!(
+            wlan.writes,
+            [
+                Write { path: "/dev/wmtWifi".into(), value: "1".into() },
+                Write { path: "/dev/wmtWifi".into(), value: "STA".into() },
+            ]
+        );
+        assert_eq!(wlan.off_writes, [Write { path: "/dev/wmtWifi".into(), value: "0".into() }]);
+        assert_eq!(wlan.registers, ["vendor.oplus.hardware.wifi.supplicant.IOplusSupplicant/default"]);
     }
 }

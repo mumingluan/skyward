@@ -1,5 +1,5 @@
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -244,7 +244,16 @@ impl FontInfo {
 
 /// Read a font file for the life of the process: the faces borrow its bytes.
 fn leak(path: &Path) -> Result<&'static [u8]> {
-    let bytes = std::fs::read(path).map_err(|e| anyhow!("read font {}: {e}", path.display()))?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let packed = path.with_added_extension("zst");
+            let file = std::fs::File::open(&packed)
+                .with_context(|| format!("read font {} or {}", path.display(), packed.display()))?;
+            zstd::stream::decode_all(file).with_context(|| format!("decompress {}", packed.display()))?
+        }
+        Err(err) => return Err(err).with_context(|| format!("read font {}", path.display())),
+    };
     Ok(Box::leak(bytes.into_boxed_slice()))
 }
 

@@ -1,0 +1,103 @@
+<!--
+    Input:
+        device/qcom/canoe/manifest_canoe.xml
+        vendor/vivo/external/Nfc/vendor/manifest/aidl/manifest_nxp.xml
+        vendor/vivo/external/EseConfigure/manifest/android.hardware.secure_element/manifest_ese_aidl.xml
+        vendor/vivo/external/EseConfigure/manifest/android.hardware.security.keymint/android.hardware.security.keymint-service.strongbox.xml
+        vendor/vivo/external/EseConfigure/manifest/android.hardware.security.keymint/android.hardware.security.sharedsecret-service.strongbox.xml
+        vendor/vivo/hardware/interfaces/jlogic/framework_manifest.xml
+        vendor/vivo/hardware/interfaces/manifest/common_manifest.xml
+        vendor/vivo/hardware/interfaces/manifest/qcom_common_manifest.xml
+        vendor/vivo/hardware/interfaces/manifest/project/PD2505/project_manifest.xml
+-->
+<manifest version="9.0" type="device" target-level="202504">
+    <hal format="aidl">
+        <name>android.hardware.nfc</name>
+        <version>2</version>
+        <fqname>INfc/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.secure_element</name>
+        <fqname>ISecureElement/eSE1</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.security.keymint</name>
+        <version>3</version>
+        <fqname>IKeyMintDevice/strongbox</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.security.keymint</name>
+        <version>3</version>
+        <fqname>IRemotelyProvisionedComponent/strongbox</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>android.hardware.security.sharedsecret</name>
+        <fqname>ISharedSecret/strongbox</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.jlogic.hardware.display</name>
+        <fqname>IJlogicDisplaySvc/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.nxp.nxpnfc_aidl</name>
+        <fqname>INxpNfc/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.bbklog</name>
+        <fqname>IBbklog/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.configstore</name>
+        <fqname>IVivoConfigStore/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.corebspservice</name>
+        <fqname>ICoreBSPService/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.heterogeneous</name>
+        <fqname>IHeterogeneousSpace/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.omnipotentservice</name>
+        <fqname>IOmnipotentService/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.radio.vmdri</name>
+        <fqname>IVmil/slot1</fqname>
+        <fqname>IVmil/slot2</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.sectee</name>
+        <version>4</version>
+        <fqname>ISecTee/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vcode</name>
+        <fqname>IVcode/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vdtf</name>
+        <fqname>IVdtf/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vgnss</name>
+        <version>3</version>
+        <fqname>IVgnss/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vivocameraprovider</name>
+        <fqname>IVivoCameraProvider/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vmediametrics</name>
+        <fqname>IVMediaMetrics/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.vivo.hardware.vperf</name>
+        <fqname>IVPerf/default</fqname>
+    </hal>
+    <sepolicy>
+        <version>202504</version>
+    </sepolicy>
+</manifest>

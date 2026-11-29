@@ -52,6 +52,14 @@ pub fn whole(entries: &[Entry]) -> Result<Option<(&Entry, Encryption)>> {
             return Ok(Some((entry, encryption)));
         }
     }
+    // MediaTek and AOSP tables that give `keydirectory=` alongside
+    // `fileencryption=` without an explicit `metadata_encryption=` cipher
+    // encrypt the partition whole with the default AES-256-XTS software key.
+    for entry in entries {
+        if entry.extra("keydirectory").is_some() && entry.extra("fileencryption").is_some() {
+            return Ok(Some((entry, Encryption { cipher: "aes-xts-plain64".into(), wrapped: false })));
+        }
+    }
     Ok(None)
 }
 
@@ -157,6 +165,10 @@ mod tests {
         let plain = [entry(PLAIN), entry("latemount,wait")];
         assert_eq!(whole(&plain).unwrap(), None);
         assert!(!files(&plain));
+
+        let mtk = [entry("wait,check,formattable,fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption")];
+        assert_eq!(whole(&mtk).unwrap(), Some((&mtk[0], Encryption { cipher: "aes-xts-plain64".into(), wrapped: false })));
+        assert!(files(&mtk));
     }
 
     #[test]

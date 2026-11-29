@@ -1,0 +1,87 @@
+[device]
+codename = "pd2505"
+brand = "iQOO"
+model = "iQOO 15"
+ab = true
+soc = { hans = "第五代骁龙®8至尊版移动平台", hant = "Snapdragon® 8 Elite Gen 5 行動平台", en = "Snapdragon® 8 Elite Gen 5 Mobile Platform" }
+os_version_prop = "ro.vivo.default.version"
+market_name_prop = "ro.vivo.market.name"
+ota_devices = ["PD2505", "canoe"]
+
+[display]
+width = 1440
+height = 3168
+density = 560
+diagonal = 6.85
+corner_radius = 140
+
+[modules]
+sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
+
+# WLAN and QTEE secure apps load firmware from the modem partition mounted at
+# /vendor/firmware_mnt (linked at /firmware).
+[firmware]
+partition = "modem"
+
+# Persist holds QTEE rollback-protected state, KeyMint files, and the time
+# daemon's RTC offset (time/ats_2).
+[partitions]
+mounted = ["persist"]
+
+# Vivo Touch Host Processing (THP) daemon turning raw touch frames from
+# /dev/vts_thp0 into multitouch input events on vivo_ts. If recovery init
+# has already started it, Skyward supervises the existing process.
+[[service]]
+path = "/vendor/bin/vtsthp"
+args = ["--thp", "0"]
+libraries = ["/system/lib64", "/vendor/lib64"]
+user = "root"
+groups = ["system"]
+
+# Qualcomm Peach v2 Wi-Fi 7 over PCIe/CNSS2. Vivo's cnss2 selects the board RF
+# calibration file from `fix_project` before `fs_ready` triggers firmware load.
+[wlan]
+modules = ["rfkill", "qca_cld3_peach_v2"]
+writes = [
+    { path = "/sys/module/cnss2/parameters/fix_project", value = "PD2505" },
+    { path = "/sys/kernel/cnss/recovery", value = "1" },
+    { path = "/sys/kernel/cnss/fs_ready", value = "1" },
+]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+registers = ["vendor.qti.hardware.wifi.supplicant.ISupplicantVendor/default"]
+probe = "http://wifi.vivo.com.cn/generate_204"
+
+# Vivo's factory recovery full-OTA query endpoint.
+[update]
+server = "https://sysupgrade.vivo.com.cn/api2"
+vivo = { model = "PD2505", hardware = "PD2505MA", oem_projects = "PD2505+PD2505B+PD2505C+PD2505D+PD2505E+PD2505G", vgc_cu = "V000" }
+
+# qcom-hv-haptics LRA motor (~134.8 Hz resonant frequency).
+[haptics]
+resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
+strength = { lightest = 0.25, strongest = 0.75 }
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/goodix",
+    "vendor/fingerprint",
+    "vendor/fpdata",
+]
+
+[wipe]
+logs = [
+    "/data/bbklog",
+    "/data/vlog",
+    "/data/vendor/diag",
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+    "/data/vendor/wlan_logs",
+]

@@ -316,7 +316,7 @@ impl Phone {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
             };
-            let script = script::read(&text).with_context(|| format!("read {path}"))?;
+            let script = script::read_as_init(&text).with_context(|| format!("read {path}"))?;
             waiting.extend(script.imports.iter().filter_map(|import| self.expand(import)));
             self.actions.extend(script.actions);
             for mut program in script.programs {

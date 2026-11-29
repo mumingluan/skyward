@@ -75,36 +75,27 @@ const DIRECTORY_OFF: &str = "hwservicemanager.disabled";
 /// as the framework's description of what it offers.
 const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 
+/// The recovery ramdisk's own copy of `hwservicemanager`, on phones whose
+/// recovery ramdisk carries it alongside `servicemanager`, and the property
+/// it sets once it takes calls.
+const RECOVERY_HARDWARE_DIRECTORY: &str = "/system/bin/hwservicemanager";
+const HARDWARE_DIRECTORY_READY: &str = "hwservicemanager.ready";
+
+/// Whether the recovery ramdisk carries and runs its own `hwservicemanager`.
+pub fn recovery_runs_hardware_directory() -> bool {
+    Path::new(RECOVERY_HARDWARE_DIRECTORY).is_file() && crate::services::running(RECOVERY_HARDWARE_DIRECTORY).is_some()
+}
+
 /// What the directory for the phone's hardware services of the older kind
-/// needs before it will run inside a recovery. The program is the installed
-/// system's own: it is built to run before any partition is mounted, so it
-/// asks for a loader under a name a recovery does not carry; it decides what
-/// may register from labels a recovery does not carry either; and it reads
-/// the driver under a name that a recovery, which has the driver's own
-/// filesystem, does not have.
+/// needs before it will run inside a recovery. Where the recovery ramdisk
+/// carries its own `hwservicemanager` (as on Vendor-Freeze / `vendor_boot`
+/// recoveries whose `/linkerconfig/ld.config.txt` belongs to the vendor API
+/// level rather than the newer installed system's), `init`'s own service is
+/// restarted once the manifest and labels are in place. Otherwise the
+/// installed system's own binary is prepared with its bootstrap loader.
 ///
 /// `wanted` names the hardware services that will be asked for.
 pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
-    // A loader and the lowest libraries are built together and agree
-    // between them on how a program's own storage is laid out, so the
-    // installed system's programs are loaded by the installed system's
-    // loader rather than by the older one a recovery carries.
-    let loader = Path::new(EARLY_LOADER);
-    let from = bundle(RUNTIME_BUNDLE)?
-        .map(|at| at.join(BUNDLE_LOADER))
-        .filter(|p| p.is_file())
-        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?;
-    let dir = loader.parent().expect("the loader is in a directory");
-    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    // Made under the recovery's own umask the folder is root's alone, and
-    // the programs that ask for this loader run as the users their init
-    // scripts name: as the system's own folder is, it is open to all.
-    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.exists() {
-        fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
-    }
-    std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     let driver = Path::new(HARDWARE_DRIVER);
     if !driver.exists() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
@@ -125,13 +116,71 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     fs::set_permissions(RECOVERY_LABELS, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
     fs::copy(from, &into).with_context(|| format!("copy {} to {}", from.display(), into.display()))?;
+    fs::set_permissions(&into, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .with_context(|| format!("let every user read {}", into.display()))?;
+    if let Some(manifest_dir) = Path::new(RECOVERY_MANIFEST).parent() {
+        fs::create_dir_all(manifest_dir).with_context(|| format!("make {}", manifest_dir.display()))?;
+        fs::set_permissions(manifest_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .with_context(|| format!("open {} to every user", manifest_dir.display()))?;
+    }
     fs::write(RECOVERY_MANIFEST, describe_hardware(wanted)?).with_context(|| format!("write {RECOVERY_MANIFEST}"))?;
     fs::set_permissions(RECOVERY_MANIFEST, std::os::unix::fs::PermissionsExt::from_mode(0o644))
         .with_context(|| format!("let every user read {RECOVERY_MANIFEST}"))?;
-    // The directory turns itself off when it cannot find its own
-    // description, and a run of it before this was written may have left
-    // that behind.
     skyward_sys::set_prop(DIRECTORY_OFF, "false")?;
+
+    if Path::new(RECOVERY_HARDWARE_DIRECTORY).is_file() {
+        if skyward_sys::prop("init.svc.hwservicemanager").as_deref() == Some("running") {
+            skyward_sys::set_prop("ctl.stop", "hwservicemanager").context("have init stop hwservicemanager")?;
+            skyward_sys::wait_prop("init.svc.hwservicemanager", "stopped", STOP_TIMEOUT)?;
+        }
+        skyward_sys::set_prop(HARDWARE_DIRECTORY_READY, "false")?;
+        skyward_sys::set_prop("ctl.start", "hwservicemanager").context("have init start hwservicemanager")?;
+        skyward_sys::wait_prop(HARDWARE_DIRECTORY_READY, "true", REGISTER_TIMEOUT)?;
+        return Ok(());
+    }
+
+    // A loader and the lowest libraries are built together and agree
+    // between them on how a program's own storage is laid out, so the
+    // installed system's programs are loaded by the installed system's
+    // loader rather than by the older one a recovery carries.
+    let loader = Path::new(EARLY_LOADER);
+    let from = bundle(RUNTIME_BUNDLE)?
+        .map(|at| at.join(BUNDLE_LOADER))
+        .filter(|p| p.is_file())
+        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?;
+    let dir = loader.parent().expect("the loader is in a directory");
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    // Made under the recovery's own umask the folder is root's alone, and
+    // the programs that ask for this loader run as the users their init
+    // scripts name: as the system's own folder is, it is open to all.
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("open {} to every user", dir.display()))?;
+    if loader.exists() {
+        fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
+    }
+    std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
+    stop_init_service_at(RECOVERY_HARDWARE_DIRECTORY)?;
+    if skyward_sys::prop("init.svc.hwservicemanager").as_deref() == Some("running") {
+        skyward_sys::set_prop("ctl.stop", "hwservicemanager").context("have init stop hwservicemanager")?;
+        skyward_sys::wait_prop("init.svc.hwservicemanager", "stopped", STOP_TIMEOUT)?;
+    }
+    Ok(())
+}
+
+/// If `init` itself is running a recovery-ramdisk service at `path` (such
+/// as bare `qseecomd` or `boot@1.2-service` started before partitions and
+/// firmware were mounted), tell `init` to stop it so Skyward can start the
+/// installed system's service with its full sockets, groups, and mounts.
+pub fn stop_init_service_at(path: &str) -> Result<()> {
+    let Some(pid) = crate::services::running(path) else { return Ok(()) };
+    for (prop, value) in skyward_sys::props(SERVICE_PIDS) {
+        if value.parse() == Ok(pid) {
+            let service = &prop[SERVICE_PIDS.len()..];
+            skyward_sys::set_prop("ctl.stop", service).with_context(|| format!("have init stop {service}"))?;
+            skyward_sys::wait_prop(&format!("init.svc.{service}"), "stopped", STOP_TIMEOUT)?;
+            skyward_sys::kmsg(&format!("stopped init's {service} (pid {pid}) before starting {path}"))?;
+        }
+    }
     Ok(())
 }
 

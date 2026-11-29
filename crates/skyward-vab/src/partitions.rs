@@ -29,7 +29,7 @@ pub struct Mounts {
 /// goes under /mnt.
 pub fn mount_point(base: &str) -> PathBuf {
     let root = Path::new("/").join(base);
-    if base != "system" && fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+    if !matches!(base, "system" | "system_ext" | "product") && fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
         root
     } else {
         Path::new("/mnt").join(base)

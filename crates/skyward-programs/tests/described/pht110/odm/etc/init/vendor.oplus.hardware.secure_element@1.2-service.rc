@@ -1,0 +1,4 @@
+service secure_element-1-2 /odm/bin/hw/vendor.oplus.hardware.secure_element@1.2-service
+    class hal
+    user secure_element
+    group secure_element

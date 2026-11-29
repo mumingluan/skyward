@@ -133,9 +133,69 @@ impl Binder {
     }
 
     /// Call method `code` on `handle` and wait for what it answers.
+    ///
+    /// Dedicated recovery ramdisks build `servicemanager` with libbinder's
+    /// `"RECO"` header, whereas unified `vendor_boot` ramdisks build it with
+    /// `"SYST"`; when `enforceInterface` rejects the header with `BAD_TYPE`
+    /// (`-2147483647`), negotiate and cache the matching mark transparently.
     pub fn transact(&self, handle: u32, code: u32, data: &impl Payload) -> Result<Reply<'_>> {
+        use crate::parcel::{CALL_PREFIX, HEADER, HEADER_SYSTEM, HEADER_VENDOR};
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        const BAD_TYPE: i32 = i32::MIN + 1;
+        static PREFERRED_HEADER: AtomicI32 = AtomicI32::new(HEADER);
+
         let payload = data.values();
         let addresses = data.addresses();
+        let pointed = data.pointed();
+        let has_call_header = payload.len() >= 12
+            && payload[..8] == CALL_PREFIX
+            && i32::from_le_bytes(payload[8..12].try_into().expect("four bytes")) == HEADER;
+
+        if !has_call_header {
+            return match self.transact_once(handle, code, payload, addresses, pointed)? {
+                Ok(reply) => Ok(reply),
+                Err(status) => bail!("the call failed in the driver with error {status}"),
+            };
+        }
+
+        let preferred = PREFERRED_HEADER.load(Ordering::Relaxed);
+        let mut candidates = Vec::with_capacity(3);
+        for hdr in [preferred, HEADER_SYSTEM, HEADER, HEADER_VENDOR] {
+            if !candidates.contains(&hdr) {
+                candidates.push(hdr);
+            }
+        }
+        let mut buf = Vec::new();
+        for hdr in candidates {
+            let slice = if hdr == HEADER {
+                payload
+            } else {
+                buf.clear();
+                buf.extend_from_slice(payload);
+                buf[8..12].copy_from_slice(&hdr.to_le_bytes());
+                &buf
+            };
+            match self.transact_once(handle, code, slice, addresses, pointed)? {
+                Ok(reply) => {
+                    PREFERRED_HEADER.store(hdr, Ordering::Relaxed);
+                    return Ok(reply);
+                }
+                Err(BAD_TYPE) => continue,
+                Err(status) => bail!("the call failed in the driver with error {status}"),
+            }
+        }
+        bail!("the call failed in the driver with error {BAD_TYPE}")
+    }
+
+    fn transact_once(
+        &self,
+        handle: u32,
+        code: u32,
+        payload: &[u8],
+        addresses: &[u64],
+        pointed: u64,
+    ) -> Result< std::result::Result<Reply<'_>, i32> > {
         let td = TransactionData {
             target: handle as u64,
             code,
@@ -154,7 +214,7 @@ impl Binder {
         };
         write.extend_from_slice(bytes_of(&td));
         if !addresses.is_empty() {
-            write.extend_from_slice(&data.pointed().to_ne_bytes());
+            write.extend_from_slice(&pointed.to_ne_bytes());
         }
         // The driver answers a call with a handful of short notices; what
         // the other side sent lands in the mapped room, not here. While the
@@ -164,13 +224,13 @@ impl Binder {
         let mut said = [0u8; SAID_BYTES];
         loop {
             let heard = self.exchange(&mut waiting, &mut said).context("send a call")?;
-            if let Some(reply) = self.take_in(&said[..heard], &mut waiting, true)? {
+            if let Some(outcome) = self.take_in(&said[..heard], &mut waiting, true)? {
                 // What is still waiting to be told is told now: nothing
                 // asks the driver on this thread again for certain.
                 if !waiting.words.is_empty() {
                     self.exchange(&mut waiting, &mut []).context("answer the driver")?;
                 }
-                return Ok(reply);
+                return Ok(outcome);
             }
         }
     }
@@ -251,7 +311,7 @@ impl Binder {
     /// one, what the driver says of a reply that did not arrive is of a
     /// reply this thread gave, to a caller that has gone since: there is
     /// nobody left to tell.
-    fn take_in(&self, mut said: &[u8], waiting: &mut Waiting, calling: bool) -> Result<Option<Reply<'_>>> {
+    fn take_in(&self, mut said: &[u8], waiting: &mut Waiting, calling: bool) -> Result<Option<std::result::Result<Reply<'_>, i32>>> {
         while said.len() >= 4 {
             let note = u32::from_ne_bytes(said[..4].try_into().expect("four bytes"));
             said = &said[4..];
@@ -283,10 +343,10 @@ impl Binder {
                     if td.flags & TF_STATUS_CODE != 0 {
                         let code = unsafe { std::ptr::read_unaligned(td.buffer as *const i32) };
                         self.free(td.buffer)?;
-                        bail!("the call failed in the driver with error {code}");
+                        return Ok(Some(Err(code)));
                     }
                     let data = unsafe { std::slice::from_raw_parts(td.buffer as *const u8, td.data_size as usize) };
-                    return Ok(Some(Reply { binder: self, buffer: td.buffer, data }));
+                    return Ok(Some(Ok(Reply { binder: self, buffer: td.buffer, data })));
                 }
                 BR_DEAD_REPLY | BR_FAILED_REPLY | BR_FROZEN_REPLY if !calling => {}
                 BR_DEAD_REPLY => bail!("the other side is gone"),

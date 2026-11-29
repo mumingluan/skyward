@@ -47,7 +47,10 @@ pub struct Update {
 impl Update {
     /// The version the package installs, as its build names it.
     pub fn version(&self) -> Option<&str> {
-        self.metadata.get("post-build-incremental")
+        self.metadata
+            .get("version_name")
+            .or_else(|| self.metadata.get("post-version"))
+            .or_else(|| self.metadata.get("post-build-incremental"))
     }
 
     /// Whether the system it installs needs all user data erased before it
@@ -127,9 +130,17 @@ fn text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String> {
 pub struct Phone {
     /// ro.product.device
     pub device: String,
+    /// Additional board/product identifiers accepted for `pre-device`.
+    pub aliases: Vec<String>,
     /// ro.serialno
     pub serial: String,
     pub installed: Option<Build>,
+}
+
+impl Phone {
+    pub fn matches_device(&self, name: &str) -> bool {
+        self.device == name || self.aliases.iter().any(|alias| alias == name)
+    }
 }
 
 /// The installed system, from its build.prop files.
@@ -149,7 +160,7 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
         return Err(Refusal::NotAb(kind.to_string()));
     }
     let devices = m.get("pre-device").unwrap_or_default();
-    if !listed(&phone.device, devices) {
+    if !listed(&phone.device, devices) && !phone.aliases.iter().any(|alias| listed(alias, devices)) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     if let Some(serials) = m.get("serialno")
@@ -212,6 +223,7 @@ METADATA_SIZE=1024
     fn phone() -> Phone {
         Phone {
             device: "ishtar".into(),
+            aliases: Vec::new(),
             serial: "2674dc3e".into(),
             installed: Some(Build { timestamp: 1_778_243_655, security_patch: "2026-04-01".into() }),
         }

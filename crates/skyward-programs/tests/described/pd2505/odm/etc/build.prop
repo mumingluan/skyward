@@ -1,0 +1,41 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.odm.brand=vivo
+ro.product.odm.device=canoe
+ro.product.odm.manufacturer=vivo
+ro.product.odm.model=vivo
+ro.product.odm.name=canoe
+ro.odm.build.date=Wed Nov 11 04:53:27 CST 2026
+ro.odm.build.date.utc=1794344007
+ro.odm.build.fingerprint=vivo/PD2505/PD2505:16/BP2A.250605.031.A3/261111045327:user/release-keys
+ro.odm.build.id=BP2A.250605.031.A3
+ro.odm.build.tags=release-keys
+ro.odm.build.type=user
+ro.odm.build.version.incremental=261111045327
+ro.odm.build.version.release=16
+ro.odm.build.version.release_or_codename=16
+ro.odm.build.version.sdk=36
+ro.odm.build.version.sdk_full=36.0
+ro.odm.build.display.id=BP2A.250605.031.A3 release-keys
+ro.odm.build.description=canoe-user 16 BP2A.250605.031.A3 261111045327 release-keys
+####################################
+# from device/qcom/canoe/odm.prop
+####################################
+# Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+#
+# ODM Build Properties
+#
+ro.vendor.qti.va_odm.support=1
+####################################
+# from variable ADDITIONAL_ODM_PROPERTIES
+####################################
+ro.product.board=canoe
+####################################
+# from variable PRODUCT_ODM_PROPERTIES
+####################################
+vendor.audio.feature.deepbuffer_as_primary.enable=false
+vendor.audio.feature.dynamic_ecns.enable=true
+# end of file

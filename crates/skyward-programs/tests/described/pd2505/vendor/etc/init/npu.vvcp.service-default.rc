@@ -1,0 +1,4 @@
+service vendor.npu.vvcp.service-default /vendor/bin/hw/vendor.vivo.hardware.npu.vvcp-service.example
+    class hal
+    user system
+    group system

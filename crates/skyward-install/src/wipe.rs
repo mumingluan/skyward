@@ -73,7 +73,7 @@ fn check(metadata: &Metadata, phone: &Phone, tags: &str) -> Result<(), Refusal> 
         return Err(Refusal::NotBrick(kind.to_string()));
     }
     let devices = metadata.get("pre-device").unwrap_or_default();
-    if !devices.split('|').any(|name| name.trim() == phone.device) {
+    if !devices.split('|').any(|name| phone.matches_device(name.trim())) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     match metadata.get("serialno") {
@@ -111,7 +111,7 @@ mod tests {
     use super::*;
 
     fn phone() -> Phone {
-        Phone { device: "ishtar".into(), serial: "2674dc3e".into(), installed: None }
+        Phone { device: "ishtar".into(), aliases: Vec::new(), serial: "2674dc3e".into(), installed: None }
     }
 
     fn metadata(lines: &[&str]) -> Metadata {

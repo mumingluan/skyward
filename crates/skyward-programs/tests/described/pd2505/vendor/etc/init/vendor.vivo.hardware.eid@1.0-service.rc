@@ -1,0 +1,7 @@
+service eid-1 /vendor/bin/hw/vendor.vivo.hardware.eid@1.0-service
+	interface aidl vendor.vivo.hardware.eid.IEidDeviceAidl/default
+	class hal
+	disabled
+	oneshot
+	user  system
+	group system

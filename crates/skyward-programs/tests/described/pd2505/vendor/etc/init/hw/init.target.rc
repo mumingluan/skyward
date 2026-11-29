@@ -1,0 +1,199 @@
+
+# Copyright (c) 2019-2021, The Linux Foundation. All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are
+# met:
+#     * Redistributions of source code must retain the above copyright
+#       notice, this list of conditions and the following disclaimer.
+#     * Redistributions in binary form must reproduce the above
+#       copyright notice, this list of conditions and the following
+#       disclaimer in the documentation and/or other materials provided
+#       with the distribution.
+#     * Neither the name of The Linux Foundation nor the names of its
+#       contributors may be used to endorse or promote products derived
+#       from this software without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
+# WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
+# ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
+# BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+# CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+# SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+# BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+# WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+# OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
+# IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+#
+# Changes from Qualcomm Technologies, Inc. are provided under the following license:
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause-Clear
+
+import /vendor/etc/init/hw/init.qti.kernel.rc
+
+on early-init
+    write /proc/sys/kernel/printk_devkmsg ratelimited
+    export MEMTAG_OPTIONS off
+
+on init
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+    chown system system /sys/devices/platform/soc/1d84000.ufshc/auto_hibern8
+    chmod 0660 /sys/devices/platform/soc/1d84000.ufshc/auto_hibern8
+    start logd
+    setprop sys.wifi.fs_ready.started 0
+    setprop sys.wifi.fs_ready.end 0
+
+on early-fs
+    start vold
+
+on fs
+    write /proc/bootvprof "INIT:Mount_START"
+    mount_all /vendor/etc/fstab.qcom --early
+    chown root system /mnt/vendor/persist
+    chmod 0771 /mnt/vendor/persist
+    restorecon_recursive /mnt/vendor/persist
+    mkdir /mnt/vendor/persist/secnvm 0770 system system
+    mkdir /mnt/vendor/persist/data 0700 system system
+    write /proc/bootvprof "INIT:Mount_END"
+    restorecon_recursive /mnt/vendor/persist/audio
+    restorecon_recursive /mnt/vendor/persist/bluetooth
+    restorecon_recursive /mnt/vendor/persist/camera
+    restorecon_recursive /mnt/vendor/persist/data
+    restorecon_recursive /mnt/vendor/persist/display
+    restorecon_recursive /mnt/vendor/persist/hexlp
+    restorecon_recursive /mnt/vendor/persist/hlos_rfs
+    restorecon_recursive /mnt/vendor/persist/hvdcp_opti
+    restorecon_recursive /mnt/vendor/persist/iar_db
+    restorecon_recursive /mnt/vendor/persist/rfs
+    restorecon_recursive /mnt/vendor/persist/secnvm
+    restorecon_recursive /mnt/vendor/persist/sensors
+    restorecon_recursive /mnt/vendor/persist/time
+    restorecon_recursive /mnt/vendor/persist/vpp
+
+
+on late-fs
+    write /proc/bootvprof "INIT:Mount_START --late"
+    #exec_start wait_for_keymaster
+    mount_all /vendor/etc/fstab.qcom --late
+    write /proc/bootvprof "INIT:Mount_END --late"
+
+on post-fs-data
+    mkdir /vendor/data/tombstones 0771 system system
+    # Enable WLAN cold boot calibration
+    wait /sys/kernel/cnss/fs_ready
+    setprop sys.wifi.fs_ready.started 1
+    write /sys/kernel/cnss/fs_ready 1
+    setprop sys.wifi.fs_ready.end 1
+
+	#vivo wcn add for multi-bdf begin
+	chown root root /sys/module/icnss2/parameters/iwlan_country
+	chmod 0777 /sys/module/icnss2/parameters/iwlan_country
+	write /sys/module/icnss2/parameters/iwlan_country ${ro.product.country.region}
+	chown root root /sys/module/icnss2/parameters/iregion_version
+	chmod 0777 /sys/module/icnss2/parameters/iregion_version
+	write /sys/module/icnss2/parameters/iregion_version ${ro.vivo.system.region.version}
+	chown root root /sys/module/cnss2/parameters/wlan_country
+	chown root root /sys/module/cnss2/parameters/fix_project
+	chmod 0777 /sys/module/cnss2/parameters/wlan_country
+	chmod 0777 /sys/module/cnss2/parameters/fix_project
+	write /sys/module/cnss2/parameters/wlan_country ${ro.product.country.region}
+	write /sys/module/cnss2/parameters/fix_project ${ro.product.model.bbk}
+	#vivo wcn add for multi-bdf end
+
+on early-boot
+    verity_update_state
+
+on boot
+    write /dev/cpuset/audio-app/cpus 0-1
+    # Add a cpuset for the camera daemon
+    # We want all cores for camera
+    mkdir /dev/cpuset/camera-daemon
+    write /dev/cpuset/camera-daemon/cpus 0-7
+    write /dev/cpuset/camera-daemon/mems 0
+    chown cameraserver cameraserver /dev/cpuset/camera-daemon
+    chown cameraserver cameraserver /dev/cpuset/camera-daemon/tasks
+    chmod 0660 /dev/cpuset/camera-daemon/tasks
+    chown system /sys/devices/platform/soc/990000.i2c/i2c-0/0-0038/trusted_touch_enable
+    chmod 0660 /sys/devices/platform/soc/990000.i2c/i2c-0/0-0038/trusted_touch_enable
+    chown system /sys/devices/platform/soc/990000.spi/spi_master/spi0/spi0.0/trusted_touch_enable
+    chmod 0660 /sys/devices/platform/soc/990000.spi/spi_master/spi0/spi0.0/trusted_touch_enable
+    chown system /sys/devices/system/cpu/hyp_core_ctl/enable
+    chown system /sys/devices/system/cpu/hyp_core_ctl/hcc_min_freq
+
+    # add by tinno for add pogokeyboard aidl service begin
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/muteled
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/connect
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/info
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/pogo_hall
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/pogo_ps
+    chmod 0666 /sys/devices/virtual/pogopin/keyboard/get_sn
+    chown system system /sys/devices/virtual/pogopin/keyboard/pogo_hall
+    chown system system /sys/devices/virtual/pogopin/keyboard/pogo_ps
+    chown system system /sys/devices/virtual/pogopin/keyboard/get_sn
+    # add by tinno for add pogokeyboard aidl service end
+
+on property:vendor.display.lcd_density=560
+   setprop dalvik.vm.heapgrowthlimit 256m
+
+on property:vendor.display.lcd_density=640
+   setprop dalvik.vm.heapgrowthlimit 512m
+
+on init && property:ro.boot.mode=charger
+    mount_all /vendor/etc/charger_fstab.qcom --early
+    wait_for_prop vendor.all.modules.ready 1
+
+on charger
+    start vendor.power_off_alarm
+    write /sys/kernel/cnss/charger_mode 1
+
+#service vendor.lowi /vendor/bin/sscrpcd
+#   class core
+#   user system
+#   group system wakelock
+#   capabilities BLOCK_SUSPEND
+
+#pd-mapper
+service vendor.pd_mapper /vendor/bin/pd-mapper
+    class core
+    user system
+    group system
+
+#Peripheral manager
+service vendor.per_mgr /vendor/bin/pm-service
+    class core
+    user system
+    group system
+    ioprio rt 4
+
+service vendor.per_proxy /vendor/bin/pm-proxy
+    class core
+    user system
+    group system
+    disabled
+
+#service vendor.mdm_helper /vendor/bin/mdm_helper
+#    class core
+#    group system wakelock
+#    disabled
+
+on property:init.svc.vendor.per_mgr=running
+    start vendor.per_proxy
+
+on property:sys.shutdown.requested=*
+    write /sys/kernel/qcom_rproc/shutdown_in_progress 1
+    stop vendor.per_proxy
+
+on property:vold.decrypt=trigger_restart_framework
+   start vendor.cnss_diag
+
+service vendor.cnss_diag /system/vendor/bin/cnss_diag -q -f -t HELIUM
+   class main
+   user system
+   group system wifi inet sdcard_rw media_rw diag
+   oneshot
+
+on early-boot && property:persist.vendor.pcie.boot_option=*
+    write /sys/bus/platform/devices/1c00000.qcom,pcie/debug/boot_option ${persist.vendor.pcie.boot_option}
+    write /sys/bus/platform/devices/1c08000.qcom,pcie/debug/boot_option ${persist.vendor.pcie.boot_option}

@@ -115,6 +115,30 @@ impl Ramdisk {
         self.entries.iter().find(|e| e.name == name)
     }
 
+    /// Group a top-level directory and its children at the start without
+    /// changing their relative order or moving them ahead of the root.
+    pub fn prioritize_tree(&mut self, dir: &str) {
+        self.entries.sort_by_key(|e| match e.name.as_str() {
+            "." | "/" => 0,
+            path if path.split('/').next() == Some(dir) => 1,
+            _ => 2,
+        });
+    }
+
+    /// Overlay `other` onto `self` in kernel initramfs order: entries already
+    /// present in `self` take `other`'s metadata and contents in place (keeping
+    /// parent directories ahead of their children), and new entries follow in
+    /// `other`'s order.
+    pub fn overlay(&mut self, other: Ramdisk) {
+        for entry in other.entries {
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.name == entry.name) {
+                *existing = entry;
+            } else {
+                self.entries.push(entry);
+            }
+        }
+    }
+
     /// Unpack the archive over `root`, as the kernel unpacks each archive of
     /// an initramfs over those before it: an entry takes the place of what
     /// is there of another kind, a folder already there stays, and each
@@ -149,6 +173,20 @@ impl Ramdisk {
     /// Add a root-owned regular file, creating missing parent directories.
     pub fn add(&mut self, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
         self.insert(name, S_IFREG | mode, data)
+    }
+
+    /// Replace a regular file's contents and mode where it is already in the
+    /// ramdisk, or add it as a root-owned regular file where it is not.
+    pub fn upsert(&mut self, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
+        match self.entries.iter_mut().find(|e| e.name == name) {
+            Some(e) if e.mode & S_IFMT == S_IFREG => {
+                e.mode = S_IFREG | (mode & 0o7777);
+                e.data = data;
+                Ok(())
+            }
+            Some(_) => bail!("{name} is not a regular file"),
+            None => self.add(name, mode, data),
+        }
     }
 
     /// Point `name` to `target`: a link already there is pointed anew, and
@@ -452,5 +490,35 @@ mod tests {
         assert_eq!((unzip.data.as_slice(), unzip.mode, unzip.gid), (b"recovery".as_slice(), S_IFLNK | 0o755, 2000));
         assert_eq!(back.entries.len(), count, "no second entry of the name");
         assert!(back.find("system/bin/ziptool").is_some(), "what it pointed to stays");
+    }
+
+    #[test]
+    fn overlay_replaces_shared_files_in_place_and_appends_new_entries() {
+        let mut base = Ramdisk { entries: Vec::new() };
+        base.add("lib/modules/ufs-qcom.ko", 0o644, b"ko".to_vec()).unwrap();
+        base.add("system/lib64/libc.so", 0o644, b"vb-libc".to_vec()).unwrap();
+
+        let mut top = Ramdisk { entries: Vec::new() };
+        top.add("system/lib64/libc.so", 0o644, b"rec-libc".to_vec()).unwrap();
+        top.add("system/bin/recovery", 0o755, b"skyward".to_vec()).unwrap();
+
+        base.overlay(top);
+        let names: Vec<&str> = base.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "lib",
+                "lib/modules",
+                "lib/modules/ufs-qcom.ko",
+                "system",
+                "system/lib64",
+                "system/lib64/libc.so",
+                "system/bin",
+                "system/bin/recovery",
+            ]
+        );
+        assert_eq!(base.find("system/lib64/libc.so").unwrap().data, b"rec-libc");
+        assert_eq!(base.find("lib/modules/ufs-qcom.ko").unwrap().data, b"ko");
+        assert_eq!(base.find("system/bin/recovery").unwrap().data, b"skyward");
     }
 }

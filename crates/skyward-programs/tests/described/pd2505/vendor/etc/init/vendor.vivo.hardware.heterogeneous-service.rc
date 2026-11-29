@@ -1,0 +1,5 @@
+service vivo-hardware-heterogeneous-hal /vendor/bin/hw/vendor.vivo.hardware.heterogeneous-service
+    class hal
+    user system
+    group system readproc
+    priority -4 # ANDROID_PRIORITY_DISPLAY

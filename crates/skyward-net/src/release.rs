@@ -7,6 +7,7 @@ use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use serde::Deserialize;
+use ureq::ResponseExt;
 
 /// The key and first block the stock updater seals its questions with,
 /// and the server its answers, when no account is signed in.
@@ -180,6 +181,156 @@ pub fn length(agent: &ureq::Agent, url: &str) -> Result<u64> {
     crate::download::content_length(head.headers()).context("the server does not say how long the package is")
 }
 
+/// What the server is asked about: Xiaomi's updater query or Vivo's
+/// factory recovery query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Query {
+    Xiaomi(Installed),
+    Vivo(VivoInstalled),
+}
+
+/// Installed Vivo / iQOO system details for Vivo's recovery OTA endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VivoInstalled {
+    pub model: String,
+    pub hardware: String,
+    pub oem_projects: String,
+    pub vgc_cu: String,
+    /// Installed software version, such as `PD2505_A_17.1.11.4.W10.V000L1`
+    /// or `17.1.11.4.W10.V000L1`.
+    pub version: String,
+    /// `ro.build.version.sdk`, such as `37`.
+    pub sdk: String,
+}
+
+const VIVO_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VIVO_ALT: &[u8; 64] = b"Q8vN-ryaEJGoTWOtK_qMkh5RZ6LxcUA3dnzeHu2XjSbVsFYwfPD94C0lm1Ip7gBi";
+const VIVO_FALLBACK_IMEI: &str = "b6053526d663b9d485876c6313dd289ec84fc018a4d7b7c9fb2ee437975615cf";
+
+pub fn vivo_encode(plain: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(plain.as_bytes());
+    b64.bytes()
+        .map(|b| {
+            VIVO_STD
+                .iter()
+                .position(|&c| c == b)
+                .map_or(b as char, |idx| VIVO_ALT[idx] as char)
+        })
+        .collect()
+}
+
+pub fn vivo_decode(encoded: &str) -> Result<String> {
+    let mut std_b64: String = encoded
+        .trim()
+        .bytes()
+        .map(|b| {
+            VIVO_ALT
+                .iter()
+                .position(|&c| c == b)
+                .map_or(b as char, |idx| VIVO_STD[idx] as char)
+        })
+        .collect();
+    while !std_b64.len().is_multiple_of(4) {
+        std_b64.push('=');
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(std_b64)
+        .context("the Vivo update server's answer is not valid encoded data")?;
+    String::from_utf8(bytes).context("the Vivo update server's answer is not UTF-8")
+}
+
+#[derive(Deserialize)]
+struct VivoAnswer {
+    #[serde(rename = "fileLength")]
+    file_length: String,
+    version: String,
+    url: String,
+    #[serde(rename = "checkString", default)]
+    check_string: String,
+}
+
+pub fn vivo_release(model: &str, decoded: &str) -> Result<Option<Release>> {
+    if decoded.trim() == "n" {
+        return Ok(None);
+    }
+    let ans: VivoAnswer = serde_json::from_str(decoded).context("read the Vivo update server's answer")?;
+    let bytes: u64 = ans.file_length.parse().with_context(|| format!("invalid fileLength {}", ans.file_length))?;
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    let version = if ans.version.starts_with(model) {
+        ans.version.clone()
+    } else {
+        format!("{model}_A_{}", ans.version)
+    };
+    let name = format!("{model}-ota_full-{}.zip", ans.version);
+    ensure!(!ans.url.is_empty(), "Vivo update server returned an empty URL");
+    let md5 = if ans.check_string.len() == 32 && ans.check_string.bytes().all(|b| b.is_ascii_hexdigit()) {
+        ans.check_string.to_lowercase()
+    } else {
+        String::new()
+    };
+    Ok(Some(Release {
+        version,
+        name,
+        urls: vec![ans.url],
+        md5,
+        size: format!("{gib:.1}G"),
+        length: Some(bytes),
+    }))
+}
+
+impl VivoInstalled {
+    pub fn plain_params(&self) -> String {
+        let mut sw = self.version.trim();
+        if let Some((_, rest)) = sw.split_once("_A_") {
+            sw = rest;
+        }
+        let vgc_sw = {
+            let mut parts = sw.split('.');
+            match (parts.next(), parts.next()) {
+                (Some(a), Some(b)) => format!("{a}.{b}.1"),
+                _ => "17.0.1".into(),
+            }
+        };
+        let full_ver = format!("{}_N_{}_{}", self.model, self.hardware, sw);
+        format!(
+            "model={}&hardware={}&version={}&oem=N&sdkVersion={}&scy=0&imei={}&emmcid=12345678901234567890&snp=N&romVersion=N&custom=N&gn=0&oemProjects={}&vgcCu={}&hasVgc=1&countryRegion=N&vgcSwVer={}&pver=1&jvq_type=0&httpsSupport=1&errType=0&errVersion=&upsreason=&fbe_reason=",
+            self.model, self.hardware, full_ver, self.sdk, VIVO_FALLBACK_IMEI, self.oem_projects, self.vgc_cu, vgc_sw
+        )
+    }
+}
+
+/// Ask `server` which system is the newest for `query`.
+pub fn ask_query(agent: &ureq::Agent, server: &str, query: &Query) -> Result<Option<Release>> {
+    match query {
+        Query::Xiaomi(installed) => ask(agent, server, installed),
+        Query::Vivo(vivo) => ask_vivo(agent, server, vivo),
+    }
+}
+
+pub fn ask_vivo(agent: &ureq::Agent, server: &str, vivo: &VivoInstalled) -> Result<Option<Release>> {
+    let encoded = vivo_encode(&vivo.plain_params());
+    let body_form = format!("param={encoded}&jvq=1.0.3");
+    let mut response = agent
+        .post(server)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(body_form.as_bytes())
+        .with_context(|| format!("ask {server}"))?;
+    let status = response.status();
+    ensure!(status.is_success(), "{server} answered {status}");
+    let raw = response.body_mut().read_to_string().with_context(|| format!("read the answer of {server}"))?;
+    let mut rel = match vivo_release(&vivo.model, &vivo_decode(&raw)?)? {
+        Some(r) => r,
+        None => return Ok(None),
+    };
+    if let Ok(resp) = agent.get(&rel.urls[0]).header("Range", "bytes=0-0").call() {
+        let final_url = resp.get_uri().to_string();
+        if final_url.starts_with("http://") || final_url.starts_with("https://") {
+            rel.urls[0] = final_url.replacen("http://", "https://", 1);
+        }
+    }
+    Ok(Some(rel))
+}
+
 /// Ask `server` which system is the newest for `installed`.
 pub fn ask(agent: &ureq::Agent, server: &str, installed: &Installed) -> Result<Option<Release>> {
     let q = seal(&installed.question());
@@ -267,5 +418,17 @@ mod tests {
         assert_eq!(e.to_string(), "the update server answered 2001 (device not found)");
         let nowhere = r#"{"LatestRom":{"version":"V","filename":"a.zip","md5":"m","filesize":"1G"},"MirrorList":[]}"#;
         assert!(release(nowhere).is_err(), "a package with no place to download it from");
+    }
+
+    #[test]
+    fn vivo_recovery_query_encodes_and_decodes_real_server_response() {
+        let sample = "ADJ2L5PuMyhY6l_jEejzTM-4TecmW9Q4TMkzovJ06RJ9L5gYEejzTMZYTvm9TvmPWv1RTMQYheQfT-fPEzfzURJsEejzLa_4caTIoDg9ARWCcyUDZ5_uoX6SU27YZ0gFo2WYo0_ncyHDo2_wt06SxyhOZ5Cutqk4Ty-PTMdDWMcuT4KuT4KPT0gwxksCLrWWW-6Y5hQ9kCuV_hTfU46Z5h8s5rHCThrOWk__Ty_LLk1Y6CWWA5P_TaH9kk1K_uTfU0P_M2_Gkk1ILXj9LlUSZ21mhyrVAy_oWMK262us6kPux2U4LN4PTMKDW9dlTNKPWq6Ccv1Fx0_uxNCK_NECTNk2URQYU2hDc0uwxeCK_NECTNh3MugK_NECTNhWKh7PWzmfoeTfoe-4oucPTv15TNQfMN-2URQYUyrSxN42URQYLyrD6aUnc2kgk-KDWMQCMk-2cyg9UrW4A5Put56nxaWuJ2n4Ua89klhfcygDUN4fJ26SxyhkAR8utRJuxyr4LR6uJXhfo2uF65HgZeZfWMTCTe6HWeZ9ZeuHWNdCONc0Z9Z9TMWH6NEmO5heON_2Z9QPOy-46NUzW0T162ED65k4T9c1W9k0TMhe6z6Ccv1ux5CeL5KgW2hHWeKC65Zf6MrnZ2hnT5J2T5k46MH9W562TN_2O5kPOyK9OMdPTeTmW0Z0T0WHZMT4TMhzWNZDWN82TNKfWqEsE2Wj65WVkl_DL51XEejzEX4";
+        let decoded = vivo_decode(sample).unwrap();
+        assert_eq!(vivo_encode(&decoded), sample);
+        let rel = vivo_release("PD2505", &decoded).unwrap().expect("a Vivo release");
+        assert_eq!(rel.version, "PD2505_A_16.0.30.14.W10.V000L1");
+        assert_eq!(rel.length, Some(11_427_870_415));
+        assert_eq!(rel.name, "PD2505-ota_full-16.0.30.14.W10.V000L1.zip");
+        assert_eq!(vivo_release("PD2505", "n").unwrap(), None);
     }
 }

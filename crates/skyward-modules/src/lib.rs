@@ -8,39 +8,66 @@ pub mod modprobe;
 /// Where a module source's files are in the recovery: the vendor_boot
 /// ramdisk's modules under /lib/modules, the vendor_dlkm and vendor
 /// partitions where they are mounted, and the kernel's own modules in
-/// system_dlkm, which it also keeps in one folder.
+/// system_dlkm (`/system_dlkm/flatten/lib/modules` when flattened there, or
+/// `/system_dlkm/lib/modules` on GKI layouts that keep them directly under
+/// `lib/modules`).
 pub fn source_dir(source: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(match source {
         "vendor_boot" => "/lib/modules",
         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
+        "odm_dlkm" => "/odm_dlkm/lib/modules",
         "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+        "system_dlkm" => {
+            let flat = Path::new("/system_dlkm/flatten/lib/modules");
+            if flat.is_dir() {
+                "/system_dlkm/flatten/lib/modules"
+            } else {
+                "/system_dlkm/lib/modules"
+            }
+        }
         _ => bail!("unknown module source {source:?}"),
     }))
 }
 
 /// Load `names` (module names without `.ko`) with their dependencies. Each
 /// comes from the first of `dirs` that holds it, and its dependencies from
-/// that directory's modules.dep; a module the kernel already has counts as
-/// loaded. Returns the files loaded, dependencies first.
+/// that directory's modules.dep (falling back across `dirs` when `modules.dep`
+/// references a module on another DLKM partition, such as `rfkill.ko` in
+/// `system_dlkm`, or skipping if already resident in `/sys/module`); a module
+/// the kernel already has counts as loaded. Returns the files loaded,
+/// dependencies first.
 pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
     let mut loaded = Vec::new();
     for name in names {
         let file = format!("{name}.ko");
         let dir = dirs
             .iter()
-            .find(|d| d.join(&file).is_file())
+            .find(|d| d.join(&file).is_file() || find_file(d, &file).is_some())
             .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
-        let graph = parse_dep(dir)?;
-        for m in graph.load_order(std::slice::from_ref(&file)) {
-            let path = graph
-                .resolve_path(&m)
-                .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
+        if dir.join("modules.dep").is_file() {
+            let graph = parse_dep(dir)?;
+            for m in graph.load_order(std::slice::from_ref(&file)) {
+                if let Some(path) = graph.resolve_path(&m).or_else(|| dirs.iter().find_map(|d| find_file(d, &m))) {
+                    insmod(&path, "")?;
+                    loaded.push(path);
+                } else if is_resident_in_kernel(&m) {
+                    continue;
+                } else {
+                    bail!("{m} is listed in {}/modules.dep but missing from {dirs:?}", dir.display());
+                }
+            }
+        } else {
+            let path = find_file(dir, &file).unwrap_or_else(|| dir.join(&file));
             insmod(&path, "")?;
             loaded.push(path);
         }
     }
     Ok(loaded)
+}
+
+fn is_resident_in_kernel(module_file: &str) -> bool {
+    let stem = module_file.strip_suffix(".ko").unwrap_or(module_file).replace('-', "_");
+    Path::new("/sys/module").join(stem).is_dir()
 }
 
 /// A `modules.dep` graph: each module file mapped to the module files it
@@ -181,5 +208,33 @@ mod tests {
     #[test]
     fn strips_paths_to_basenames() {
         assert_eq!(basename("kernel/drivers/foo/bar.ko"), "bar.ko");
+    }
+
+    #[test]
+    fn system_dlkm_falls_back_to_lib_modules_and_cross_dir_finds_ko() {
+        let dir = source_dir("system_dlkm").unwrap();
+        assert!(
+            dir == Path::new("/system_dlkm/flatten/lib/modules") || dir == Path::new("/system_dlkm/lib/modules"),
+            "unexpected system_dlkm dir {dir:?}"
+        );
+        let root = std::env::temp_dir().join(format!("skyward-mod-test-{}", std::process::id()));
+        let sys_dlkm = root.join("system_dlkm");
+        let ven_dlkm = root.join("vendor_dlkm");
+        fs::create_dir_all(&sys_dlkm).unwrap();
+        fs::create_dir_all(&ven_dlkm).unwrap();
+        fs::write(sys_dlkm.join("rfkill.ko"), b"ko1").unwrap();
+        fs::write(ven_dlkm.join("cfg80211.ko"), b"ko2").unwrap();
+        fs::write(ven_dlkm.join("modules.dep"), "/vendor/lib/modules/cfg80211.ko: /system/lib/modules/rfkill.ko\n").unwrap();
+
+        let graph = parse_dep(&ven_dlkm).unwrap();
+        assert_eq!(graph.load_order(&["cfg80211.ko".into()]), ["rfkill.ko", "cfg80211.ko"]);
+        let dirs = [ven_dlkm.clone(), sys_dlkm.clone()];
+        let resolved: Vec<PathBuf> = graph
+            .load_order(&["cfg80211.ko".into()])
+            .into_iter()
+            .map(|m| graph.resolve_path(&m).or_else(|| dirs.iter().find_map(|d| find_file(d, &m))).unwrap())
+            .collect();
+        assert_eq!(resolved, [sys_dlkm.join("rfkill.ko"), ven_dlkm.join("cfg80211.ko")]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

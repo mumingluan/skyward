@@ -142,7 +142,11 @@ fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, s
     if total - have > room {
         bail!(NoRoom { needed: total - have, free: room });
     }
-    let mut hash = hash_of::<D>(&mut file, have, stop, progress)?;
+    let mut hash = if sum.is_empty() {
+        D::new()
+    } else {
+        hash_of::<D>(&mut file, have, stop, progress)?
+    };
     if have < total {
         let mut asked = agent.get(url);
         if have > 0 {
@@ -174,13 +178,15 @@ fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, s
             }
             let n = n.min((total - done) as usize);
             file.write_all(&buf[..n]).with_context(|| format!("write {}", part.display()))?;
-            hash.update(&buf[..n]);
+            if !sum.is_empty() {
+                hash.update(&buf[..n]);
+            }
             done += n as u64;
             progress(Progress::Downloading { done, total });
         }
         file.sync_all().with_context(|| format!("write {} through", part.display()))?;
     }
-    if hex::encode(hash.finalize()) != sum.to_lowercase() {
+    if !sum.is_empty() && hex::encode(hash.finalize()) != sum.to_lowercase() {
         drop(file);
         fs::remove_file(&part).with_context(|| format!("delete {}", part.display()))?;
         bail!(Damaged);

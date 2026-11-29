@@ -1,0 +1,136 @@
+# ==============================================
+# Android Init 配置文件
+# 功能: 管理 HaLinux 和 Alpine Linux 容器环境
+# ==============================================
+
+# ==============================================
+# 基础目录创建
+# ==============================================
+on post-fs-data
+    # 版本号属性
+    setprop vendor.iotha.version "10000"
+
+
+    # 基础目录
+    mkdir /data/vendor/halinux 0777 root root
+    mkdir /data/vendor/halinux_data 0777 root root
+    mkdir /data/vendor/halinux_data/backup 0777 root root
+    mkdir /data/vendor/halinux_data/restore 0777 root root
+    restorecon /data/vendor/halinux_data
+
+    mkdir /sys/fs/cgroup/proc_iotha 0775 root root
+    mkdir /sys/fs/cgroup/proc_iotha/app_ha 0775 root root
+    chown root root /sys/fs/cgroup/proc_iotha/cgroup.procs
+    chmod 0775 /sys/fs/cgroup/proc_iotha/cgroup.procs
+    chown root root /sys/fs/cgroup/proc_iotha/app_ha/cgroup.procs
+    chown root root /sys/fs/cgroup/proc_iotha/app_ha/cgroup.freeze
+    # 默认ha最大的使用内存是800M (单位KB)
+    setprop vendor.iotha.ha.mem.max 819200
+    # 默认ha日志文件最大100M (单位KB)
+    setprop vendor.iotha.ha.log.max 102400  
+    # 默认ha最大的使用CPU百分比 10%
+    setprop vendor.iotha.ha.cpu.max 10
+    setprop vendor.iotha.ha.freeze 0
+    setprop vendor.iotha.ha.cgroup_wstate 0
+    setprop vendor.iotha.img.state ""
+
+on property:vendor.iotha.img.state=image_mount
+    # 系统目录 (erofs 主镜像 + 伪文件系统)
+    mount erofs ${vendor.iotha.alpine.loop} /data/vendor/halinux ro
+    mount proc /proc /data/vendor/halinux/proc
+    mount sysfs /sys /data/vendor/halinux/sys
+    mount none /dev /data/vendor/halinux/dev bind
+    mount none /dev/pts /data/vendor/halinux/dev/pts bind
+
+    # 数据目录 rbind (全部由 init 在同一命名空间完成，脚本不再做 mount)
+    mount none /data/vendor/halinux_data/mnt /data/vendor/halinux/mnt bind rec
+    mount none /data/vendor/halinux_data/etc /data/vendor/halinux/etc bind rec
+    mount none /data/vendor/halinux_data/var /data/vendor/halinux/var bind rec
+    mount none /data/vendor/halinux_data/tmp /data/vendor/halinux/tmp bind rec
+    mount none /data/vendor/halinux_data/root /data/vendor/halinux/root bind rec
+    mount none /data/vendor/halinux_data/home/android/ha_config /data/vendor/halinux/home/android/ha_config bind rec
+    mount none /data/vendor/halinux_data/home/homeassistant /data/vendor/halinux/home/homeassistant bind rec
+    mount none /data/vendor/halinux_data/home/alpine /data/vendor/halinux/home/alpine bind rec
+    mount none /data/vendor/halinux_data/usr/local/include /data/vendor/halinux/usr/local/include bind rec
+    mount none /data/vendor/halinux_data/usr/local/share /data/vendor/halinux/usr/local/share bind rec
+
+    # 关键: /data 为 MS_SHARED, 上面的 ha_config rbind 与 data 侧源目录同属一个
+    # peer group。若不断开传播, 后续在 chroot 侧挂载 vivohomebridge 会被镜像回
+    # data 侧 (/data/vendor/halinux_data/.../vivohomebridge), 形成共享对导致 umount 无法
+    # 干净解除、loop 释放失败。仅将 ha_config 子树设为 private, 与 data 侧解耦
+    # (不动 /dev, 以免影响 chroot 内热插拔设备节点的可见性)。
+    mount none none /data/vendor/halinux/home/android/ha_config private rec
+
+    # vivohomebridge erofs 必须在 ha_config rbind 之后、且置 private 之后挂
+    mount erofs ${vendor.iotha.vivohomebridge.loop} /data/vendor/halinux/home/android/ha_config/custom_components/vivohomebridge ro
+
+    setprop vendor.iotha.img.state "mounted"
+
+on property:vendor.iotha.img.state=image_unmount
+    # 严格逆序解挂: 先最里层 vivohomebridge, 再各 rbind, 再伪文件系统, 最后 erofs 主镜像
+    umount /data/vendor/halinux/home/android/ha_config/custom_components/vivohomebridge
+
+    umount /data/vendor/halinux/usr/local/share
+    umount /data/vendor/halinux/usr/local/include
+    umount /data/vendor/halinux/home/alpine
+    umount /data/vendor/halinux/home/homeassistant
+    umount /data/vendor/halinux/home/android/ha_config
+    umount /data/vendor/halinux/root
+    umount /data/vendor/halinux/tmp
+    umount /data/vendor/halinux/var
+    umount /data/vendor/halinux/etc
+    umount /data/vendor/halinux/mnt
+
+    umount /data/vendor/halinux/dev/pts
+    umount /data/vendor/halinux/dev
+    umount /data/vendor/halinux/sys
+    umount /data/vendor/halinux/proc
+
+    umount /data/vendor/halinux
+
+    setprop vendor.iotha.img.state "unmounted"
+
+
+# ==============================================
+# Service 定义
+# ==============================================
+service iotha_dispatch /odm/bin/iotha.sh "iotha_dispatch"
+    class core
+    user root
+    disabled
+    oneshot
+
+service ha_launcher /odm/bin/iotha_ha.sh
+    class core
+    user root
+    disabled
+    oneshot  
+
+#监听属性变化
+on property:vendor.iotha.app2sh.cmd=*
+    start iotha_dispatch 
+
+
+on property:vendor.iotha.launcher=start
+    start ha_launcher
+on property:vendor.iotha.launcher=stop
+    stop ha_launcher
+
+
+# ==============================================
+# 触发器 - 系统控制
+# ==============================================
+
+# PID 注册到 cgroup，完成后串联触发冻结（保证时序：先注册再冻结）
+on property:vendor.iotha.ha.cgroup_xproc=* && property:vendor.iotha.ha.cgroup_wstate=1
+    write /sys/fs/cgroup/proc_iotha/app_ha/cgroup.procs ${vendor.iotha.ha.cgroup_xproc}
+    setprop vendor.iotha.ha.cgroup_wstate 0
+    setprop vendor.iotha.ha.cgroup_freeze 1
+
+on property:vendor.iotha.ha.cgroup_unfreeze=1
+    write /sys/fs/cgroup/proc_iotha/app_ha/cgroup.freeze 0
+    setprop vendor.iotha.ha.freeze 0
+
+on property:vendor.iotha.ha.cgroup_freeze=1
+    write /sys/fs/cgroup/proc_iotha/app_ha/cgroup.freeze 1
+    setprop vendor.iotha.ha.freeze 1

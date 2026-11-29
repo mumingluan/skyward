@@ -105,7 +105,7 @@ mod sys {
     use anyhow::{bail, ensure, Context, Result};
     use skyward_block::area::HEADER;
     use skyward_block::{dm, BY_NAME};
-    use skyward_bootimg::{BootImage, Ramdisk};
+    use skyward_bootimg::{Ramdisk, RecoveryImage};
     use skyward_sys::bcb::{self, Bcb};
     use skyward_systems::boot::{Start, INIT, START};
     use std::ffi::CString;
@@ -449,11 +449,19 @@ mod sys {
     /// when the bootloader starts the recovery, and its own first program
     /// started, once what the start set up is taken down.
     fn recovery() -> Result<!> {
-        let name = format!("recovery{}", skyward_block::slot_suffix()?.unwrap_or_default());
-        by_name(&name)?;
+        let suffix = skyward_block::slot_suffix()?.unwrap_or_default();
+        let dedicated = format!("recovery{suffix}");
+        let name = match partition(&dedicated, &format!("{BY_NAME}/{dedicated}"), Duration::from_millis(500)) {
+            Ok(_) => dedicated,
+            Err(_) => {
+                let shared = format!("vendor_boot{suffix}");
+                by_name(&shared)?;
+                shared
+            }
+        };
         let at = format!("{BY_NAME}/{name}");
-        let image = BootImage::parse(&fs::read(&at).with_context(|| format!("read {at}"))?).with_context(|| format!("read the image in {at}"))?;
-        let ramdisk = Ramdisk::decode(&image.ramdisk).with_context(|| format!("read the ramdisk in {at}"))?;
+        let image = RecoveryImage::parse(&fs::read(&at).with_context(|| format!("read {at}"))?).with_context(|| format!("read the image in {at}"))?;
+        let ramdisk = Ramdisk::decode(image.ramdisk()).with_context(|| format!("read the ramdisk in {at}"))?;
         take_down()?;
         ramdisk.unpack(Path::new("/")).with_context(|| format!("unpack the ramdisk in {at}"))?;
         log(&format!("the ramdisk in {at} is unpacked, and its first program takes over"));

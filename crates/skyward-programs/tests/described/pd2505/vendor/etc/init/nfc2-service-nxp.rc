@@ -1,0 +1,21 @@
+on property:vendor.vivo.nfc.boot=1
+    enable vendor.nfc_hal_service_v2
+on property:vendor.vivo.nfc.boot=2
+    enable vendor.nfc_hal_service_v2
+on property:vendor.vivo.nfc.chip.type=SN220
+	setprop persist.vendor.vivo.nfc.chip.type SN220
+on property:vendor.vivo.nfc.chip.type=PN560
+	setprop persist.vendor.vivo.nfc.chip.type PN560
+on property:vendor.vivo.nfc.chip.type=SN110
+	setprop persist.vendor.vivo.nfc.chip.type SN110
+
+on property:vendor.vivo.nfc.halDead=1
+   restart vendor.nfc_hal_service_v2
+
+service vendor.nfc_hal_service_v2 /vendor/bin/hw/android.hardware.nfc2-service.nxp
+    interface aidl android.hardware.nfc.INfc/default
+    interface aidl vendor.nxp.nxpnfc_aidl.INxpNfc/default
+    class early_hal
+    disabled
+    user nfc
+    group nfc drmrpc system

@@ -1,0 +1,100 @@
+
+on boot
+    # lra vibrator begin
+    mkdir /data/vendor/vibrator 0770 system system
+
+    chmod 0666 /dev/vivo_haptic
+    chown system system /dev/vivo_haptic
+    chmod 0666 /dev/vivo_haptic_vice
+    chown system system /dev/vivo_haptic_vice
+    chmod 0666 /dev/vivo_haptic_core
+    chown system system /dev/vivo_haptic_core
+
+    chmod 0666 /sys/kernel/hold_actuator/hold_status
+    chown system system /sys/kernel/hold_actuator/hold_status
+
+    chmod 0666 /sys/class/leds/vibrator/reg
+    chown system system /sys/class/leds/vibrator/reg
+
+    chmod 0666 /sys/class/leds/vibrator/f0_save
+    chown system system /sys/class/leds/vibrator/f0_save
+    chmod 0666 /sys/class/qcom-haptics/f0_save
+    chown system system /sys/class/qcom-haptics/f0_save
+
+    # lra vibrator end
+
+# =============================================================================================
+#      注意：该rc文件为线性马达的Hal绑定的文件，只有线性马达机型才会生效，是项目选择性拷贝的
+#      注意：请不要将非振动马达相关的设备节点权限操作，放到此文件配置，避免不生效
+#      注意：配置相关节点权限，请按格式在规定区域配置
+#      若有疑问，请咨询 张小东-软件项目部
+# ==============================================================================================
+
+service vendor.vibrator-default /vendor/bin/hw/vendor.vivo.hardware.vibrator.custom.service
+    class hal
+    user system
+    group system
+
+    setenv RICHTAP_DEVICE_PATH  /dev/vivo_haptic;/dev/vivo_haptic_vice
+    setenv ENV_RICHTAP_CONFIG_PATH /odm/etc/aac_richtap.config;/odm/etc/aac_richtap_1.config
+
+on property:sys.boot_completed=1
+    chmod 0666 /dev/vivo_haptic_core
+    chown system system /dev/vivo_haptic_core
+    chmod 0666 /dev/vivo_haptic
+    chown system system /dev/vivo_haptic
+    chmod 0666 /dev/vivo_haptic_vice
+    chown system system /dev/vivo_haptic_vice
+    setprop vendor.haptic.calibrate.done 1
+
+# =============================================================================================
+#      注意：该rc文件为线性马达的Hal绑定的文件，只有线性马达机型才会生效，是项目选择性拷贝的
+#      注意：请不要将非振动马达相关的设备节点权限操作，放到此文件配置，避免不生效
+#      注意：配置相关节点权限，请按格式在规定区域配置
+#      若有疑问，请咨询 张小东-软件项目部
+# ==============================================================================================
+
+    chmod 0666 /sys/kernel/hold_actuator/hold_status1
+    chmod 0666 /sys/kernel/hold_actuator/hold_status2
+    chmod 0666 /sys/kernel/hold_actuator/hold_status3
+    chmod 0666 /sys/kernel/hold_actuator/hold_status4
+    chmod 0666 /sys/kernel/hold_actuator/hold_status5
+    chmod 0666 /sys/kernel/ois0_ctrl/hold_ois
+    chmod 0666 /sys/kernel/ois1_ctrl/hold_ois
+    chmod 0666 /sys/kernel/ois2_ctrl/hold_ois
+    chmod 0666 /sys/kernel/ois3_ctrl/hold_ois
+    chmod 0666 /sys/kernel/hold_actuator_rear_main/hold_status
+    chmod 0666 /sys/kernel/hold_actuator_tele/hold_status
+    chown system system /sys/kernel/hold_actuator/hold_status1
+    chown system system /sys/kernel/hold_actuator/hold_status2
+    chown system system /sys/kernel/hold_actuator/hold_status3
+    chown system system /sys/kernel/hold_actuator/hold_status4
+    chown system system /sys/kernel/hold_actuator/hold_status5
+    chown system system /sys/kernel/ois0_ctrl/hold_ois
+    chown system system /sys/kernel/ois1_ctrl/hold_ois
+    chown system system /sys/kernel/ois2_ctrl/hold_ois
+    chown system system /sys/kernel/ois3_ctrl/hold_ois
+    chown system system /sys/kernel/hold_actuator_rear_main/hold_status
+    chown system system /sys/kernel/hold_actuator_tele/hold_status
+
+    chmod 0666 /sys/kernel/shortTorchFlash/shortTorchFlashLED
+    chown system system /sys/kernel/shortTorchFlash/shortTorchFlashLED
+    chmod 0666 /sys/kernel/shortTorchFlash1/shortTorchFlashLED1
+    chown system system /sys/kernel/shortTorchFlash1/shortTorchFlashLED1
+
+    chmod 0666 /sys/kernel/hold_actuator/hold_status
+    chmod 0666 /sys/kernel/hold_actuator_rear_wide/hold_status
+    chmod 0666 /sys/kernel/hold_actuator_rear_tele/hold_status
+    chmod 0666 /sys/kernel/ois0_ctrl/hold_status
+    chmod 0666 /sys/kernel/ois1_ctrl/hold_status
+    chmod 0666 /sys/kernel/ois2_ctrl/hold_status
+    chmod 0666 /sys/kernel/ois3_ctrl/hold_status
+    chmod 0666 /sys/kernel/ois4_ctrl/hold_status
+    chown system system /sys/kernel/hold_actuator/hold_status
+    chown system system /sys/kernel/hold_actuator_rear_wide/hold_status
+    chown system system /sys/kernel/hold_actuator_rear_tele/hold_status
+    chown system system /sys/kernel/ois0_ctrl/hold_status
+    chown system system /sys/kernel/ois1_ctrl/hold_status
+    chown system system /sys/kernel/ois2_ctrl/hold_status
+    chown system system /sys/kernel/ois3_ctrl/hold_status
+    chown system system /sys/kernel/ois4_ctrl/hold_status

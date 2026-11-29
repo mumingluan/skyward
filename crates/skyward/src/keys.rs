@@ -123,7 +123,14 @@ fn drive(driver: &Driver, modules: &[PathBuf]) -> Result<()> {
 pub fn start(steps: &[Step], modules: &[PathBuf]) -> Result<()> {
     for step in steps {
         match step {
-            Step::Start(program) => crate::services::start(std::slice::from_ref(program.as_ref()), None)?,
+            Step::Start(program) => {
+                if program.service.path.ends_with("/hwservicemanager") && crate::secure::recovery_runs_hardware_directory() {
+                    skyward_sys::kmsg("using the recovery's own /system/bin/hwservicemanager")?;
+                    continue;
+                }
+                crate::secure::stop_init_service_at(&program.service.path)?;
+                crate::services::start(std::slice::from_ref(program.as_ref()), None)?;
+            }
             Step::Drive(driver) => drive(driver, modules)?,
             Step::ServeElements => {
                 let readers = skyward_omapi::start()?;
