@@ -101,7 +101,7 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 - **跨平台 WLAN 驱动与服务拉起**：
   - **iQOO 15 (`pd2505`)**：支持跨 `vendor_boot`、`vendor_dlkm`、`vendor` 与非扁平化 `system_dlkm/lib/modules` 解析 `.ko` 依赖，自动挂载 `modem` 固件分区，按原厂时序写入 Vivo `cnss2` `fix_project` 与校准开关拉起高通 Peach v2 Wi-Fi 7（`qca_cld3_peach_v2`），并放行 `ISupplicantVendor` 扩展服务注册。
   - **OPPO Find N3 Flip (`pht110`)**：等待 `btmtk_uart_unify` + `uart_launcher`（`/dev/ttyS3`）行规程就绪与 `ConnV3` 异步预校准完成（`wait_connv3_precal`）后再发起 WMT 上电请求，配合 `wlan_assistant` 加载 NVRAM 与 `IOplusSupplicant` 服务注册；仓库 `devices/pht110/` 提供针对 Recovery `disable_dma32=on` 且移除 `wlan_page_pool` 环境的 MT6639 PCIe 32 位低位 DMA 驱动补丁、编译脚本、DWARF/BTF ABI 校验工具与重打包脚本。
-- **FBEv2 解密、安全服务与在线更新**：补齐高通 `qseecomd` / `smcinvoke` / `onekeymint` 与联发科 Trustonic `mcDriverDaemon`（挂载 `persist`、`nvdata`、`nvcfg`、`protect1`、`protect2`）服务链，同步主系统 `ro.hardware.gatekeeper` / `ro.hardware.kmsetkey` 硬件模块选择属性，清理 ramdisk 内各分区 `build.prop` 旧安全补丁属性；修复 Binder `FLAT_BINDER_OBJECT` 对齐与 EROFS/F2FS 挂载 SELinux 上下文回退，新增 `canoe` / `OP5607L1` 等板级代号校验及 Vivo 原厂 OTA 查询接口（`sysupgrade.vivo.com.cn/api2`）。
+- **FBEv2 解密、安全服务、`fastbootd` 与在线更新**：补齐高通 `qseecomd` / `smcinvoke` / `onekeymint` 与联发科 Trustonic `mcDriverDaemon`（挂载 `persist`、`nvdata`、`nvcfg`、`protect1`、`protect2`）服务链，同步主系统 `ro.hardware.gatekeeper` / `ro.hardware.kmsetkey` 硬件模块选择属性，清理 ramdisk 内各分区 `build.prop` 旧安全补丁属性；修复 Binder `FLAT_BINDER_OBJECT` 对齐与 EROFS/F2FS 挂载 SELinux 上下文回退，支持 `[fastboot] properties` 拉起 Vivo 属性门控的 ramdisk `IBootControl`/`IHealth`/`IFastboot` 服务并在退出 `fastbootd` 挂载 `/vendor` 时自动清理被遮蔽的 ramdisk 服务，新增 `canoe` / `OP5607L1` 等板级代号校验及 Vivo 原厂 OTA 查询接口（`sysupgrade.vivo.com.cn/api2`）。
 
 ### 🚧 施工中
 

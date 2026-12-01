@@ -75,6 +75,9 @@ pub struct DeviceConfig {
     pub wipe: Wipe,
     #[serde(default)]
     pub backup: Backup,
+    /// Properties set before bringing up the recovery's userspace `fastbootd`.
+    #[serde(default)]
+    pub fastboot: Fastboot,
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
@@ -101,6 +104,17 @@ pub struct Stock {
     /// Partition name inside the OTA payload (`recovery` or `vendor_boot`).
     #[serde(default = "default_stock_partition")]
     pub partition: String,
+}
+
+/// What a phone's recovery ramdisk expects before starting `fastbootd` while
+/// `super` stays unmounted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Fastboot {
+    /// System properties set before switching the USB port to `fastboot`,
+    /// such as vendor triggers that start the ramdisk's boot-control, health
+    /// and fastboot HAL services.
+    #[serde(default)]
+    pub properties: Vec<Property>,
 }
 
 /// What brings the phone's WLAN up inside a recovery, which loads none of
@@ -685,6 +699,13 @@ impl DeviceConfig {
                 stock.partition
             );
         }
+        for p in &cfg.fastboot.properties {
+            ensure!(
+                !p.property.is_empty() && !p.property.contains(char::is_whitespace),
+                "[fastboot] properties: {:?} is not a property's name",
+                p.property
+            );
+        }
         if let Some(wlan) = &cfg.wlan {
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
             for p in &wlan.properties {
@@ -1096,6 +1117,13 @@ mod tests {
         assert!(pd2505.display.crtc_off);
         assert!(pd2505.update.as_ref().and_then(|u| u.vivo.as_ref()).is_some());
         assert!(pd2505.owners.is_empty());
+        assert_eq!(
+            pd2505.fastboot.properties,
+            [
+                Property { property: "recovery.fastboot_mode".into(), value: "1".into() },
+                Property { property: "recovery.service".into(), value: "1".into() },
+            ]
+        );
         let pd_wlan = pd2505.wlan.as_ref().unwrap();
         assert!(pd_wlan.pre_services.is_empty());
         assert_eq!(pd_wlan.modules, ["rfkill", "qca_cld3_peach_v2"]);

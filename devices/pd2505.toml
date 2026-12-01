@@ -38,6 +38,15 @@ libraries = ["/system/lib64", "/vendor/lib64"]
 user = "root"
 groups = ["system"]
 
+# Vivo's init.recovery.platform.rc keeps the ramdisk IBootControl, IHealth and
+# IFastboot AIDL services disabled until these properties are set; setting
+# fastboot_mode=1 first avoids matching the mode=0 keystore2 trigger.
+[fastboot]
+properties = [
+    { property = "recovery.fastboot_mode", value = "1" },
+    { property = "recovery.service", value = "1" },
+]
+
 # Qualcomm Peach v2 Wi-Fi 7 over PCIe/CNSS2. Vivo's cnss2 selects the board RF
 # calibration file from `fix_project` before `fs_ready` triggers firmware load.
 [wlan]
