@@ -461,20 +461,73 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         || parse_opt::<u32>(oplus_chg.join("battery/voocchg_ing"), "voocchg_ing")?.is_some_and(|v| v > 0)
         || parse_opt::<u32>(oplus_chg.join("battery/fast_charge"), "fast_charge")?.is_some_and(|v| v > 0)
         || parse_opt::<u32>(oplus_chg.join("usb/fast_chg_type"), "fast_chg_type")?.is_some_and(|v| v > 0);
+    let design = match vivo_cms_design(root)? {
+        Some(uah) => Some(uah),
+        None => parse_opt::<i64>(dir.join("charge_full_design"), "charge_full_design")?
+            .and_then(|v| u64::try_from(v).ok())
+            .map(scale_uah),
+    };
+    let full = parse_opt::<i64>(dir.join("charge_full"), "charge_full")?
+        .and_then(|v| u64::try_from(v).ok())
+        .map(scale_uah);
     Ok(Some(Battery {
         level: parse(&read(dir.join("capacity"))?, "capacity")?,
         charge,
         temp: parse_opt(dir.join("temp"), "temp")?,
         health: read_opt(dir.join("health"))?,
         cycles: parse_opt::<i32>(dir.join("cycle_count"), "cycle_count")?.and_then(|c| u32::try_from(c).ok()),
-        design: parse_opt::<i64>(dir.join("charge_full_design"), "charge_full_design")?.and_then(|v| u64::try_from(v).ok()),
-        full: parse_opt::<i64>(dir.join("charge_full"), "charge_full")?.and_then(|v| u64::try_from(v).ok()),
+        design,
+        full,
         voltage,
         // How quickly the charger charges: Qualcomm quick_charge_type 1..=4 or
         // OPLUS SUPERVOOC / PD fast charge nodes under oplus_chg.
         quick,
         plugged,
     }))
+}
+
+/// Fuel gauges such as Vivo's `ex-bms` (`sh366101`) report capacity in mAh
+/// (e.g. `6630`) rather than µAh (`6_630_000`).
+fn scale_uah(v: u64) -> u64 {
+    if v > 0 && v < 100_000 { v * 1000 } else { v }
+}
+
+/// Read a single non-zero big-endian 32-bit FDT cell (`<u32>`) when present;
+/// absent or multi-cell properties yield `None` so callers keep fallback
+/// behavior.
+fn read_fdt_u32(path: &Path) -> Result<Option<u32>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes.as_slice().try_into().ok().map(u32::from_be_bytes).filter(|&v| v > 0)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// On Vivo / iQOO Qualcomm phones driven by `vfcs-cms`, Qualcomm's
+/// `qti_battery_charger` keeps the uncustomized QRD reference profile in
+/// `battery/charge_full_design` (e.g. `2371000` µAh on SM8850), while the
+/// phone's typical and rated capacities live on `cms`'s device-tree node and
+/// its external fuel gauge (`vivo,ex-fg-psy-name`).
+fn vivo_cms_design(root: &Path) -> Result<Option<u64>> {
+    let cms_of = root.join("cms/device/of_node");
+    if !cms_of.is_dir() {
+        return Ok(None);
+    }
+    for prop in ["vivo,power-bigdata-capacity_max", "vivo,bat-cap-mah"] {
+        if let Some(mah) = read_fdt_u32(&cms_of.join(prop))? {
+            return Ok(Some(u64::from(mah) * 1000));
+        }
+    }
+    if let Some(psy) = read_opt(cms_of.join("vivo,ex-fg-psy-name"))? {
+        let psy = psy.trim_end_matches('\0').trim();
+        if !psy.is_empty() {
+            return Ok(parse_opt::<i64>(root.join(psy).join("charge_full_design"), "charge_full_design")?
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .map(scale_uah));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the power supply in `dir` says a charger or a computer is
@@ -671,5 +724,50 @@ mod tests {
         assert_eq!(b.level, 90);
         assert_eq!(b.cycles, None);
         assert_eq!(b.full, None);
+    }
+
+    #[test]
+    fn vivo_cms_typical_and_external_bms_override_qrd_design_capacity() {
+        // iQOO 15 (PD2505): Qualcomm's battery node retains the Pakala QRD
+        // 2371 mAh profile while Vivo's cms_v5 FDT node and bq_bms fuel gauge
+        // carry the real 7000 mAh typical and 6630 mAh rated capacities.
+        let class = tempfile::tempdir().unwrap();
+        let supplies = class.path().join("power_supply");
+        let bat = supplies.join("battery");
+        let bms = supplies.join("bq_bms");
+        let cms_of = supplies.join("cms/device/of_node");
+        fs::create_dir_all(&bat).unwrap();
+        fs::create_dir_all(&bms).unwrap();
+        fs::create_dir_all(&cms_of).unwrap();
+        for (k, v) in [
+            ("type", "Battery"),
+            ("status", "Charging"),
+            ("capacity", "35"),
+            ("charge_full_design", "2371000"),
+            ("charge_full", "6671000"),
+        ] {
+            fs::write(bat.join(k), format!("{v}\n")).unwrap();
+        }
+        for (k, v) in [("type", "Unknown"), ("charge_full_design", "6630"), ("charge_full", "6671000")] {
+            fs::write(bms.join(k), format!("{v}\n")).unwrap();
+        }
+        fs::write(cms_of.join("vivo,power-bigdata-capacity_max"), 7000u32.to_be_bytes()).unwrap();
+        fs::write(cms_of.join("vivo,bat-cap-mah"), 6630u32.to_be_bytes()).unwrap();
+        fs::write(cms_of.join("vivo,ex-fg-psy-name"), b"bq_bms\0").unwrap();
+
+        let b = battery(&supplies).unwrap().expect("battery");
+        assert_eq!(b.design, Some(7_000_000));
+        assert_eq!(b.full, Some(6_671_000));
+
+        fs::remove_file(cms_of.join("vivo,power-bigdata-capacity_max")).unwrap();
+        assert_eq!(battery(&supplies).unwrap().unwrap().design, Some(6_630_000));
+
+        // Unexpected multi-cell FDT layout falls back to vivo,ex-fg-psy-name
+        // (`bq_bms/charge_full_design` in mAh) rather than failing.
+        fs::write(cms_of.join("vivo,bat-cap-mah"), [0u8; 8]).unwrap();
+        assert_eq!(battery(&supplies).unwrap().unwrap().design, Some(6_630_000));
+
+        fs::remove_file(cms_of.join("vivo,ex-fg-psy-name")).unwrap();
+        assert_eq!(battery(&supplies).unwrap().unwrap().design, Some(2_371_000));
     }
 }
